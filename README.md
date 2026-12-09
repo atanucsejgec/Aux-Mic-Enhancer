@@ -128,3 +128,7 @@ Not supported yet. See [docs/WINDOWS.md](docs/WINDOWS.md) for the plan.
 - Auto gain cannot repair a signal that is already clipped at the sound card. If a hot mic distorts, lower the
   input volume in Settings → Sound → Input (or `alsamixer`, capture volume).
 - Some laptop jacks make a short "pop" when the mic is opened. This is hardware.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
