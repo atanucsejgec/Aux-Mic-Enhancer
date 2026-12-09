@@ -7,8 +7,8 @@
 //                            all the text on screen becomes selectable, like Google Lens. Page Down again
 //                            (or Esc) closes it.
 //
-// Icon colours: grey = off, green = enhanced mic on, red = voice typing (listening),
-// orange = voice typing (turning speech into text).
+// Background behind the icon: orange = voice typing is getting ready or finishing (wait), one short red
+// flash = ready, speak now. Otherwise none; a mic with sound waves means it is on.
 import GObject from 'gi://GObject';
 import St from 'gi://St';
 import Gio from 'gi://Gio';
@@ -29,18 +29,21 @@ const VOICE_TYPE = GLib.build_filenamev([HOME_BIN, 'voice-type']);
 const SCREEN_LENS = GLib.build_filenamev([HOME_BIN, 'screen-lens']);
 const HOTKEY = 'Page_Up';
 const LENS_HOTKEY = 'Page_Down';
-const STATE_CLASSES = ['aux-mic-on', 'aux-mic-off', 'aux-mic-listening', 'aux-mic-busy'];
+const READY_FLASH_MS = 2000;
+const PILL = 'border-radius: 12px; padding: 2px 7px;';
 
 const Indicator = GObject.registerClass(
 class AuxMicIndicator extends PanelMenu.Button {
     _init() {
         super._init(0.0, 'Aux Mic Enhance', true);
         this._icon = new St.Icon({icon_name: 'audio-input-microphone-symbolic', style_class: 'system-status-icon'});
-        this.add_child(this._icon);
+        // Own box behind the icon: panel themes recolour icons, but leave this background alone.
+        this._pill = new St.Bin({child: this._icon, y_align: Clutter.ActorAlign.CENTER});
+        this.add_child(this._pill);
         this._busy = false;
         this._on = false;
         this._dictation = null;      // {proc, stdout, cancel}
-        this._dictState = null;      // 'listening' | 'transcribing'
+        this._dictState = null;      // 'busy' (wait) | 'listening' (speak now)
         this._typedOnce = false;
         this._lens = null;           // running screen-lens process
         this._lensBusy = false;      // screenshot being taken
@@ -140,13 +143,14 @@ class AuxMicIndicator extends PanelMenu.Button {
         this._dictation = d;
         this._typedOnce = false;
         this._stopping = false;
-        this._dictState = 'listening';
+        this._dictState = 'busy';       // until the engine says the mic is ready
         this._show();
         this._readLine(d);
         proc.wait_async(null, () => {
             if (this._dictation === d) {
                 this._dictation = null;
                 this._dictState = null;
+                this._endFlash();
                 this._show();
             }
         });
@@ -157,7 +161,8 @@ class AuxMicIndicator extends PanelMenu.Button {
         if (!this._dictation) return;
         this._stopping = true;
         this._dictation.proc.send_signal(15);
-        this._dictState = 'transcribing';
+        this._dictState = 'busy';
+        this._endFlash();
         this._show();
     }
 
@@ -178,12 +183,32 @@ class AuxMicIndicator extends PanelMenu.Button {
         if (kind === 'TEXT' && msg) {
             this._typeText((this._typedOnce ? ' ' : '') + msg);
             this._typedOnce = true;
-        } else if (kind === 'STATUS' && (msg === 'listening' || msg === 'transcribing')) {
-            // after Page Up stops it, stay orange until the last phrase is typed
-            if (this._dictation && !this._stopping) { this._dictState = msg; this._show(); }
+        } else if (kind === 'STATUS' && msg === 'listening') {
+            // Ready: red until it is stopped. "transcribing" is ignored on purpose, because it keeps
+            // listening meanwhile. After Page Up stops it, stay orange until the last phrase is typed.
+            // The engine repeats "listening" after every phrase; only the first one flashes red.
+            if (this._dictation && !this._stopping && this._dictState !== 'listening') {
+                this._dictState = 'listening';
+                this._flashReady();
+            }
         } else if (kind === 'ERROR') {
             Main.notify('Voice typing', msg);
         }
+    }
+
+    _flashReady() {
+        this._endFlash();
+        this._flashId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, READY_FLASH_MS, () => {
+            this._flashId = 0;
+            this._show();
+            return GLib.SOURCE_REMOVE;
+        });
+        this._show();
+    }
+
+    _endFlash() {
+        if (this._flashId) GLib.source_remove(this._flashId);
+        this._flashId = 0;
     }
 
     _typeText(text) {
@@ -230,18 +255,14 @@ class AuxMicIndicator extends PanelMenu.Button {
     }
 
     _show() {
-        let cls, icon;
-        if (this._dictState === 'listening') { cls = 'aux-mic-listening'; icon = 'audio-input-microphone-high-symbolic'; }
-        else if (this._dictState === 'transcribing') { cls = 'aux-mic-busy'; icon = 'audio-input-microphone-high-symbolic'; }
-        else if (this._on) { cls = 'aux-mic-on'; icon = 'audio-input-microphone-high-symbolic'; }
-        else { cls = 'aux-mic-off'; icon = 'audio-input-microphone-symbolic'; }
-        this._icon.icon_name = icon;
-        for (const c of STATE_CLASSES) this._icon.remove_style_class_name(c);
-        this._icon.add_style_class_name(cls);
-        this.accessible_name = {
-            'aux-mic-listening': 'Voice typing: listening', 'aux-mic-busy': 'Voice typing: writing text',
-            'aux-mic-on': 'Aux Mic Enhance: on', 'aux-mic-off': 'Aux Mic Enhance: off',
-        }[cls];
+        let color, name;
+        if (this._dictState === 'listening') [color, name] = [this._flashId ? '#e01b24' : null, 'Voice typing: speak now'];
+        else if (this._dictState === 'busy') [color, name] = ['#e66100', 'Voice typing: please wait'];
+        else [color, name] = [null, this._on ? 'Aux Mic Enhance: on' : 'Aux Mic Enhance: off'];
+        this._icon.icon_name = this._dictState || this._on ? 'audio-input-microphone-high-symbolic' : 'audio-input-microphone-symbolic';
+        this._icon.set_style(color ? 'color: #ffffff;' : null);
+        this._pill.set_style(PILL + (color ? ` background-color: ${color};` : ''));
+        this.accessible_name = name;
     }
 
     _toggleEnhance() {
@@ -263,6 +284,7 @@ class AuxMicIndicator extends PanelMenu.Button {
     }
 
     destroy() {
+        this._endFlash();
         this._releaseHotkey();
         if (this._dictation) {
             this._dictation.cancel.cancel();

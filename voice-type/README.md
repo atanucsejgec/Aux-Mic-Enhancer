@@ -34,7 +34,10 @@ The auto-stop is **only for voice typing**. Meetings are never timed out:
 - If voice typing switched it on, and a meeting app started using it in the meantime, it is also left on, so your
   call doesn't lose its mic. It's switched off only when nothing else is using it.
 
-Top-bar icon while dictating: **red** = listening, **orange** = turning speech into text. Clicking the icon also
+After pressing Page Up, wait for the icon background to flash **red** once (2 seconds), then speak. While it is orange the mic is still
+opening and words would be lost.
+
+Top-bar icon while dictating: **orange** = wait (getting ready, or finishing after you stop), a short **red** flash = speak now. After the flash it looks normal while it keeps listening. Clicking the icon also
 stops dictation.
 
 ## Pieces

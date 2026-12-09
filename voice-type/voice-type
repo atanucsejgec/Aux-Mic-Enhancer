@@ -297,6 +297,26 @@ def source_exists(name):
         return False
 
 
+def aux_jack_plugged():
+    """False only when PipeWire says the enhanced mic's jack (e.g. Mic2) has nothing plugged in."""
+    try:
+        conf = open(os.path.expanduser("~/.config/pipewire/aux-mic-enhanced.conf")).read()
+        m = re.search(r'target\.object\s*=\s*"[^"]*__([^_"]+)__source"', conf)
+        if not m:
+            return True
+        import json
+        dump = json.loads(subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=5).stdout or "[]")
+    except Exception:                                    # noqa: BLE001
+        return True
+    for o in dump:
+        if o.get("type") != "PipeWire:Interface:Device":
+            continue
+        for r in ((o.get("info") or {}).get("params") or {}).get("EnumRoute", []) or []:
+            if r.get("direction") == "Input" and re.sub(r"^\[\w+\]\s*", "", r.get("name") or "") == m.group(1):
+                return r.get("available") != "no"
+    return True
+
+
 def main():
     cfg = load_settings()
     tr = Transcriber(cfg)
@@ -305,9 +325,15 @@ def main():
         say("ERROR", problem)
         return 1
 
+    t_start = time.time()
+    say("STATUS", "transcribing")                        # orange icon = getting ready, don't speak yet
+
     # make sure the enhanced mic is running; switch it back off afterwards if we started it
     started_enhance = False
     source = cfg["VOICE_SOURCE"]
+    if source == "aux_mic_enhanced" and not os.environ.get("VOICE_INPUT_FILE") and not aux_jack_plugged():
+        debug("aux jack is empty: using the default mic")
+        source = None                                    # nothing in the jack: built-in / default mic
     if source == "aux_mic_enhanced":
         if subprocess.run(["systemctl", "--user", "is-active", "--quiet", "aux-mic-enhanced"]).returncode != 0:
             toggle = shutil.which("aux-mic-toggle") or os.path.expanduser("~/.local/bin/aux-mic-toggle")
@@ -339,7 +365,11 @@ def main():
     signal.signal(signal.SIGINT, on_signal)
 
     tr.start()
-    say("STATUS", "listening")
+
+    def ready():
+        """The mic is open and the pop is over: red icon = you can speak now."""
+        say("STATUS", "listening")
+        debug(f"ready to listen after {time.time() - t_start:.1f} s")
 
     pause_frames = max(5, int(cfg["VOICE_PAUSE_MS"]) // 30)
     preroll, max_frames = 10, int(25 * 1000 / 30)        # 300 ms kept before speech; 25 s max phrase
@@ -393,12 +423,15 @@ def main():
             if warmup is None:
                 levels_start.append(level)
                 continue
+            if not warmup and frame_no == 5:             # no pop: ready straight away
+                ready()
             if warmup:
                 quiet_run = quiet_run + 1 if level < -50 else 0
                 if quiet_run >= 10 or frame_no >= 100:
                     warmup = False
                     floor = None
                     history = []
+                    ready()
                 continue
             floor = level if floor is None else (floor + (level - floor) * (0.3 if level < floor else 0.002))
             threshold = max(floor + 15, -50.0)

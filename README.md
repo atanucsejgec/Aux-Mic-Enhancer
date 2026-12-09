@@ -45,7 +45,7 @@ On GNOME, **log out and back in once** after the first install to see the top-ba
 
 | How | On | Off |
 |---|---|---|
-| **Top-bar mic icon** (GNOME) | click → icon turns **green** | click → icon turns **grey** |
+| **Top-bar mic icon** (GNOME) | click → sound waves appear next to the mic icon | click → the waves disappear |
 | App menu → "Aux Mic Enhance (on/off)" | click (or right-click → Turn on) | click (or right-click → Turn off) |
 | Terminal | `aux-mic-toggle on` | `aux-mic-toggle off` |
 
