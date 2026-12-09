@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Remove Aux Mic Enhance for the current user. Your mic goes back to normal.
+set -u
+EXT_UUID="aux-mic-enhance@local"
+systemctl --user stop aux-mic-enhanced 2>/dev/null
+rm -f "$HOME/.config/pipewire/aux-mic-enhanced.conf" \
+      "$HOME/.config/pipewire/pipewire.conf.d/60-aux-mic-enhanced.conf" \
+      "$HOME/.config/systemd/user/aux-mic-enhanced.service" \
+      "$HOME/.local/bin/aux-mic-toggle" \
+      "$HOME/.local/bin/voice-type" \
+      "$HOME/.local/share/applications/aux-mic-toggle.desktop"
+systemctl --user daemon-reload
+if command -v gnome-extensions >/dev/null; then
+  gnome-extensions disable "$EXT_UUID" 2>/dev/null
+  cur=$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || echo "[]")
+  new=$(echo "$cur" | sed -E "s/, ?'$EXT_UUID'//; s/'$EXT_UUID', ?//; s/'$EXT_UUID'//")
+  gsettings set org.gnome.shell enabled-extensions "$new" 2>/dev/null
+  rm -rf "$HOME/.local/share/gnome-shell/extensions/$EXT_UUID"
+fi
+echo "Aux Mic Enhance removed. (Your voice-typing settings in ~/.config/voice-type.conf were kept.)"

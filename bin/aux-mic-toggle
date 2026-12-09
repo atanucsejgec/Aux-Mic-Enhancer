@@ -1,0 +1,20 @@
+#!/bin/bash
+# Switch the enhanced aux mic on/off.  Usage: aux-mic-toggle [on|off|status]
+svc=aux-mic-enhanced
+state() { systemctl --user is-active --quiet $svc && echo on || echo off; }
+want=${1:-toggle}
+[ "$want" = status ] && { echo "Aux Mic Enhance: $(state)"; exit; }
+[ "$want" = toggle ] && { [ "$(state)" = on ] && want=off || want=on; }
+if [ "$want" = on ]; then
+  systemctl --user start $svc
+  for _ in $(seq 50); do
+    id=$(wpctl status | grep -m1 -oP '\d+(?=\. aux_mic_enhanced)'); [ -n "$id" ] && break; sleep 0.1
+  done
+  [ -n "$id" ] && wpctl set-default "$id"
+  msg="ON: meetings now get the cleaned-up mic"
+else
+  systemctl --user stop $svc
+  msg="OFF: mic is closed until an app needs it"
+fi
+[ -z "$AUX_MIC_QUIET" ] && command -v notify-send >/dev/null && notify-send -i audio-input-microphone "Aux Mic Enhance" "$msg"
+echo "Aux Mic Enhance $msg"

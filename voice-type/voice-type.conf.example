@@ -1,0 +1,17 @@
+# Settings for Page Up voice typing (voice-type). Lines are KEY=value.
+# whisper.cpp folder containing bin/whisper-cli and models/ggml-*.bin
+WHISPER_DIR="$HOME/Whisper GPU"
+# Model file (default: first models/ggml-*.bin in WHISPER_DIR)
+#WHISPER_MODEL=
+# GPU number for whisper.cpp (Vulkan). "cpu" = no GPU (about 10x slower)
+WHISPER_DEVICE=1
+# Language you speak: en, hi, bn, ... or auto
+VOICE_LANG=en
+# How long a pause (ms) ends a phrase and sends it to be typed
+VOICE_PAUSE_MS=700
+# Mic to listen on (default: the enhanced aux mic, switched on automatically)
+#VOICE_SOURCE=aux_mic_enhanced
+# Noise filter: a phrase must get at least this loud (dB), and contain this much voiced sound (ms).
+# If quiet speech gets ignored, lower VOICE_MIN_PEAK_DB (e.g. -38). If noise still turns into words, raise it.
+#VOICE_MIN_PEAK_DB=-30
+#VOICE_MIN_SPEECH_MS=300

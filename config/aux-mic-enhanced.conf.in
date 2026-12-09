@@ -1,0 +1,44 @@
+# Aux Mic (Enhanced) - runs ONLY when switched on (aux-mic-toggle / app menu "Aux Mic Enhance").
+# Started by: systemctl --user start aux-mic-enhanced
+context.properties = { log.level = 0 }
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}
+context.modules = [
+    { name = libpipewire-module-rt args = { } flags = [ ifexists nofail ] }
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-adapter }
+  { name = libpipewire-module-echo-cancel
+    args = {
+      library.name  = aec/libspa-aec-webrtc
+      node.latency  = 480/48000
+      audio.rate    = 48000
+      audio.channels = 1
+      audio.position = [ MONO ]
+      # Use whatever is playing on the default speaker/headphones as the echo reference,
+      # so you don't have to route meeting audio through a special output.
+      monitor.mode  = true
+      aec.args = {
+        webrtc.gain_control          = true
+        webrtc.noise_suppression     = true
+        webrtc.high_pass_filter      = true
+        webrtc.transient_suppression = true
+        webrtc.voice_detection       = true
+      }
+      capture.props = {
+        node.name      = "capture.aux_mic_enhanced"
+        target.object  = "@MIC_SOURCE@"
+        node.passive   = true
+        node.dont-reconnect = false
+      }
+      source.props = {
+        node.name        = "aux_mic_enhanced"
+        node.description = "Aux Mic (Enhanced)"
+        media.class      = Audio/Source
+        priority.session = 2500
+      }
+    }
+  }
+]

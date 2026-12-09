@@ -1,0 +1,6 @@
+{
+  "uuid": "aux-mic-enhance@local",
+  "name": "Aux Mic Enhance",
+  "description": "One-click top-bar switch for the enhanced aux mic (noise suppression, echo cancellation, auto gain).",
+  "shell-version": ["46", "47", "48", "49", "50"]
+}

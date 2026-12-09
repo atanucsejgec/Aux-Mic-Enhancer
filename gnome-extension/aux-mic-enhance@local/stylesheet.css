@@ -1,0 +1,4 @@
+.aux-mic-on  { color: #4fd1a5; }
+.aux-mic-off { opacity: 0.55; }
+.aux-mic-listening { color: #ef5d5d; }
+.aux-mic-busy      { color: #f5b942; }

@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mic Test Bench</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --line: #262b36; --text: #e6e8ee; --muted: #8b93a7;
+    --accent: #4fd1a5; --warn: #f5b942; --bad: #ef5d5d; --blue: #6aa8ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 28px 20px 60px; }
+  h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: .2px; }
+  .sub { color: var(--muted); margin: 0 0 22px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+  .panel h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); margin: 0 0 12px; font-weight: 600; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  label.inline { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 14px; }
+  select, input[type=text] { background: #0f1218; color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px 10px; font: inherit; min-width: 0; }
+  select { flex: 1 1 320px; }
+  input[type=text] { flex: 1 1 200px; }
+  button { background: #222837; color: var(--text); border: 1px solid #323a4d; border-radius: 8px;
+    padding: 8px 14px; font: inherit; cursor: pointer; }
+  button:hover:not(:disabled) { background: #2a3245; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--accent); color: #062a1e; border-color: var(--accent); font-weight: 600; }
+  button.rec { background: var(--bad); border-color: var(--bad); color: #fff; font-weight: 600; }
+  button.on { outline: 2px solid var(--warn); }
+  .meter { position: relative; height: 26px; background: #0b0d12; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; margin-top: 4px; }
+  .meter .fill { position: absolute; inset: 0 auto 0 0; width: 0; background: linear-gradient(90deg, var(--accent) 0 70%, var(--warn) 70% 90%, var(--bad) 90%); }
+  .meter .peak { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; left: 0; }
+  .scale { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: 14px; }
+  .stat { background: #0f1218; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  .stat .k { color: var(--muted); font-size: 12px; }
+  .stat .v { font-size: 20px; font-variant-numeric: tabular-nums; }
+  .stat .v small { font-size: 12px; color: var(--muted); }
+  canvas { width: 100%; display: block; background: #0b0d12; border: 1px solid var(--line); border-radius: 8px; margin-top: 12px; }
+  .clip { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #2a1414; color: #6b3a3a; }
+  .clip.hit { background: var(--bad); color: #fff; }
+  .hint { color: var(--muted); font-size: 13px; margin: 8px 0 0; }
+  .warn { color: var(--warn); }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; text-transform: uppercase; letter-spacing: .6px; }
+  td audio { height: 32px; width: 220px; }
+  .grade { font-weight: 700; }
+  .g-good { color: var(--accent); } .g-ok { color: var(--warn); } .g-bad { color: var(--bad); }
+  .empty { color: var(--muted); padding: 14px 6px; }
+  .err { color: var(--bad); margin-top: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Mic Test Bench</h1>
+  <p class="sub">Pick a mic, watch the live level, record a sample and play it back. Each recording is scored so you can compare mics.</p>
+
+  <section class="panel">
+    <h2>1 · Choose microphone</h2>
+    <div class="row">
+      <select id="device"><option value="">Default microphone (click "Start mic" to list all)</option></select>
+      <button id="start" class="primary">Start mic</button>
+      <button id="stop" disabled>Stop</button>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <label class="inline"><input type="checkbox" id="ns"> Noise suppression</label>
+      <label class="inline"><input type="checkbox" id="ec"> Echo cancellation</label>
+      <label class="inline"><input type="checkbox" id="agc"> Auto gain</label>
+    </div>
+    <p class="hint">Leave the three boxes off to hear the mic <b>raw</b>, which is the fair way to compare mics. Turn them on to hear what a call app would do.
+      Both of your aux mics use the same jack, so they show up as the same device ("Stereo Microphone"). Swap the plug, type the mic's name below, and record each one.</p>
+    <div id="err" class="err"></div>
+  </section>
+
+  <section class="panel">
+    <h2>2 · Live level</h2>
+    <div class="row" style="justify-content:space-between">
+      <span>Input level <span id="lvl" style="color:var(--muted)">–</span></span>
+      <span class="clip" id="clip">CLIP</span>
+    </div>
+    <div class="meter"><div class="fill" id="fill"></div><div class="peak" id="peak"></div></div>
+    <div class="scale"><span>−60 dB</span><span>−48</span><span>−36</span><span>−24</span><span>−12</span><span>0 dBFS</span></div>
+
+    <div class="stats">
+      <div class="stat"><div class="k">Level now</div><div class="v" id="sNow">– <small>dB</small></div></div>
+      <div class="stat"><div class="k">Peak (hold)</div><div class="v" id="sPeak">– <small>dB</small></div></div>
+      <div class="stat"><div class="k">Noise floor (quiet)</div><div class="v" id="sFloor">– <small>dB</small></div></div>
+      <div class="stat"><div class="k">Voice vs noise</div><div class="v" id="sSnr">– <small>dB</small></div></div>
+    </div>
+
+    <canvas id="wave" height="110"></canvas>
+    <canvas id="spec" height="140"></canvas>
+    <div class="scale"><span>50 Hz</span><span>200</span><span>1k</span><span>5k</span><span>20 kHz</span></div>
+
+    <div class="row" style="margin-top:14px">
+      <button id="monitor" disabled>🎧 Hear live (monitor)</button>
+      <button id="resetPeak" disabled>Reset peak / clip</button>
+    </div>
+    <p class="hint"><span class="warn">Use headphones for live monitoring</span>, or the speakers will feed back into the mic and howl. A good level while talking is −20 to −6 dB on the meter. If <b>CLIP</b> lights up, turn the input volume down in Settings → Sound → Input.</p>
+  </section>
+
+  <section class="panel">
+    <h2>3 · Record &amp; play back</h2>
+    <div class="row">
+      <input type="text" id="label" placeholder="Name this mic, e.g. Mic 1 (black headset)">
+      <label class="inline">Length
+        <select id="secs" style="flex:0 0 auto">
+          <option value="5">5 s</option><option value="10" selected>10 s</option><option value="20">20 s</option>
+        </select>
+      </label>
+      <button id="rec" class="rec" disabled>● Record</button>
+    </div>
+    <p class="hint" id="recHint">For a fair test: stay silent for the first 2 seconds (this measures noise), then count 1 to 10 at your normal voice, at your normal distance.</p>
+  </section>
+
+  <section class="panel">
+    <h2>4 · Compare recordings</h2>
+    <table>
+      <thead><tr><th>Mic</th><th>Play</th><th>Voice peak</th><th>Noise</th><th>Voice vs noise</th><th>Clipped</th><th>Score</th><th></th></tr></thead>
+      <tbody id="results"><tr><td colspan="8" class="empty">No recordings yet.</td></tr></tbody>
+    </table>
+    <p class="hint">Score guide: voice vs noise above 40 dB is <span class="g-good">good</span>, 30–40 dB is <span class="g-ok">OK for calls</span>, below 30 dB is <span class="g-bad">noisy</span>. Any clipping lowers the score, because clipped speech sounds distorted.</p>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const db = x => 20 * Math.log10(Math.max(x, 1e-7));
+const pct = d => Math.min(100, Math.max(0, (d + 60) / 60 * 100));
+
+let ctx, stream, src, analyser, monitorGain, timeBuf, freqBuf, raf;
+let peakHold = -Infinity, clipped = false, floorEst = null, voiceEst = -Infinity;
+let recording = null;
+let count = 0;
+
+async function listDevices(keep) {
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
+  const sel = $('device');
+  sel.innerHTML = '';
+  devs.forEach((d, i) => {
+    const o = document.createElement('option');
+    o.value = d.deviceId; o.textContent = d.label || `Microphone ${i + 1}`;
+    sel.appendChild(o);
+  });
+  if (keep && devs.some(d => d.deviceId === keep)) sel.value = keep;
+}
+
+async function start() {
+  $('err').textContent = '';
+  stop();
+  try {
+    const deviceId = $('device').value;
+    const audio = {
+      echoCancellation: $('ec').checked, noiseSuppression: $('ns').checked, autoGainControl: $('agc').checked,
+      channelCount: 1,
+    };
+    if (deviceId) audio.deviceId = { exact: deviceId };
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio });
+    } catch (e) {
+      if (e.name !== 'OverconstrainedError') throw e;
+      delete audio.deviceId;            // chosen device vanished: fall back to the default mic
+      stream = await navigator.mediaDevices.getUserMedia({ audio });
+    }
+    const used = stream.getAudioTracks()[0].getSettings().deviceId;
+    await listDevices(used);
+
+    ctx = new AudioContext();
+    src = ctx.createMediaStreamSource(stream);
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = 4096;
+    analyser.smoothingTimeConstant = 0.6;
+    src.connect(analyser);
+    monitorGain = ctx.createGain();
+    monitorGain.gain.value = 0;
+    src.connect(monitorGain).connect(ctx.destination);
+    timeBuf = new Float32Array(analyser.fftSize);
+    freqBuf = new Float32Array(analyser.frequencyBinCount);
+    resetPeak();
+    floorEst = null; voiceEst = -Infinity;
+    ['stop', 'monitor', 'resetPeak', 'rec'].forEach(id => $(id).disabled = false);
+    $('start').textContent = 'Restart mic';
+    loop();
+  } catch (e) {
+    const why = {
+      NotAllowedError: 'access was blocked. Click the icon left of the address bar → Site settings → Microphone → Allow, then reload.',
+      NotFoundError: 'no microphone was found. Check the plug and the Sound settings.',
+      NotReadableError: 'the mic is busy or the system refused it. Close other apps using it and try again.',
+    }[e.name] || (e.message || '');
+    $('err').textContent = `Could not open the microphone (${e.name}): ${why}`;
+    if (!window.isSecureContext) $('err').textContent += ' This page must be opened over https or localhost.';
+  }
+}
+
+function stop() {
+  cancelAnimationFrame(raf);
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (ctx) ctx.close();
+  stream = ctx = null;
+  ['stop', 'monitor', 'resetPeak', 'rec'].forEach(id => $(id).disabled = true);
+  $('monitor').classList.remove('on');
+  $('monitor').textContent = '🎧 Hear live (monitor)';
+}
+
+function resetPeak() { peakHold = -Infinity; clipped = false; $('clip').classList.remove('hit'); }
+
+function loop() {
+  analyser.getFloatTimeDomainData(timeBuf);
+  let sum = 0, pk = 0;
+  for (let i = 0; i < timeBuf.length; i++) { const v = timeBuf[i]; sum += v * v; const a = Math.abs(v); if (a > pk) pk = a; }
+  const rms = db(Math.sqrt(sum / timeBuf.length)), pkDb = db(pk);
+  if (pk >= 0.99) { clipped = true; $('clip').classList.add('hit'); }
+  peakHold = Math.max(peakHold, pkDb);
+  // slow-tracking noise floor (follows quiet moments) and voice level (follows loud moments)
+  floorEst = floorEst === null ? rms : (rms < floorEst ? floorEst + (rms - floorEst) * 0.2 : floorEst + 0.01);
+  voiceEst = rms > voiceEst ? rms : voiceEst - 0.03;
+
+  $('fill').style.width = pct(rms) + '%';
+  $('peak').style.left = `calc(${pct(peakHold)}% - 2px)`;
+  $('lvl').textContent = rms > -59 ? rms.toFixed(0) + ' dB' : 'silent';
+  $('sNow').innerHTML = `${rms.toFixed(1)} <small>dB</small>`;
+  $('sPeak').innerHTML = `${peakHold.toFixed(1)} <small>dB</small>`;
+  $('sFloor').innerHTML = `${floorEst.toFixed(1)} <small>dB</small>`;
+  $('sSnr').innerHTML = voiceEst - floorEst > 6 ? `${(voiceEst - floorEst).toFixed(0)} <small>dB</small>` : '– <small>talk to measure</small>';
+
+  drawWave(); drawSpec();
+  if (recording) recording.collect(rms, pk);
+  raf = requestAnimationFrame(loop);
+}
+
+function fitCanvas(c) {
+  const w = c.clientWidth * devicePixelRatio, h = c.clientHeight * devicePixelRatio;
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+  return c.getContext('2d');
+}
+
+function drawWave() {
+  const c = $('wave'), g = fitCanvas(c), w = c.width, h = c.height;
+  g.clearRect(0, 0, w, h);
+  g.strokeStyle = '#262b36'; g.beginPath(); g.moveTo(0, h / 2); g.lineTo(w, h / 2); g.stroke();
+  g.strokeStyle = '#4fd1a5'; g.lineWidth = 1.5 * devicePixelRatio; g.beginPath();
+  const n = 1024, step = timeBuf.length / n;
+  for (let i = 0; i < n; i++) {
+    const v = timeBuf[Math.floor(i * step)], x = i / n * w, y = h / 2 - v * h / 2 * 0.95;
+    i ? g.lineTo(x, y) : g.moveTo(x, y);
+  }
+  g.stroke();
+}
+
+function drawSpec() {
+  analyser.getFloatFrequencyData(freqBuf);
+  const c = $('spec'), g = fitCanvas(c), w = c.width, h = c.height;
+  g.clearRect(0, 0, w, h);
+  const nyq = ctx.sampleRate / 2, lo = Math.log10(50), hi = Math.log10(20000);
+  const grad = g.createLinearGradient(0, h, 0, 0);
+  grad.addColorStop(0, '#1d4f7a'); grad.addColorStop(1, '#6aa8ff');
+  g.fillStyle = grad; g.beginPath(); g.moveTo(0, h);
+  for (let x = 0; x <= w; x += 2) {
+    const f = Math.pow(10, lo + (hi - lo) * x / w);
+    const v = freqBuf[Math.min(freqBuf.length - 1, Math.round(f / nyq * freqBuf.length))];
+    const y = h - Math.max(0, Math.min(1, (v + 110) / 90)) * h;
+    g.lineTo(x, y);
+  }
+  g.lineTo(w, h); g.closePath(); g.fill();
+}
+
+function toggleMonitor() {
+  const on = monitorGain.gain.value === 0;
+  monitorGain.gain.value = on ? 1 : 0;
+  $('monitor').classList.toggle('on', on);
+  $('monitor').textContent = on ? '🎧 Monitoring… (click to stop)' : '🎧 Hear live (monitor)';
+}
+
+function record() {
+  const secs = +$('secs').value;
+  const name = $('label').value.trim() || `Mic test ${++count}`;
+  const chunks = [];
+  const mr = new MediaRecorder(stream);
+  const frames = [];
+  recording = { collect: (rms, pk) => frames.push([rms, pk]) };
+  mr.ondataavailable = e => chunks.push(e.data);
+  mr.onstop = () => {
+    recording = null;
+    const url = URL.createObjectURL(new Blob(chunks, { type: mr.mimeType }));
+    addResult(name, url, analyse(frames));
+    $('rec').disabled = false; $('rec').textContent = '● Record';
+  };
+  mr.start();
+  $('rec').disabled = true;
+  let left = secs;
+  $('rec').textContent = `Recording… ${left}s`;
+  const t = setInterval(() => {
+    left--;
+    if (left > 0) $('rec').textContent = `Recording… ${left}s`;
+    else { clearInterval(t); mr.stop(); }
+  }, 1000);
+}
+
+function analyse(frames) {
+  const skip = Math.min(20, frames.length >> 3); // skip the first ~0.3 s (switch-on pop)
+  const f = frames.slice(skip);
+  const levels = f.map(x => x[0]).sort((a, b) => a - b);
+  const q = p => levels[Math.min(levels.length - 1, Math.floor(p * levels.length))] ?? -100;
+  const noise = q(0.1), voice = q(0.95);
+  const peak = Math.max(...f.map(x => db(x[1])));
+  const clipFrames = f.filter(x => x[1] >= 0.99).length;
+  let snr = voice - noise;
+  let score = snr >= 40 ? 3 : snr >= 30 ? 2 : 1;
+  if (clipFrames > 0) score = Math.max(1, score - 1);
+  if (voice < -45) score = 1;
+  return { noise, voice, peak, clipFrames, snr, score };
+}
+
+function addResult(name, url, r) {
+  const tb = $('results');
+  if (tb.querySelector('.empty')) tb.innerHTML = '';
+  const grade = ['', ['Noisy', 'g-bad'], ['OK for calls', 'g-ok'], ['Good', 'g-good']][r.score];
+  const notes = [];
+  if (r.clipFrames) notes.push('too loud: lower input volume');
+  if (r.voice < -40) notes.push('very quiet: speak closer or raise volume');
+  const tr = document.createElement('tr');
+  tr.innerHTML = `
+    <td><b></b></td>
+    <td><audio controls src="${url}"></audio></td>
+    <td>${r.peak.toFixed(1)} dB</td>
+    <td>${r.noise.toFixed(1)} dB</td>
+    <td>${r.snr.toFixed(0)} dB</td>
+    <td>${r.clipFrames ? `<span class="g-bad">yes (${r.clipFrames})</span>` : 'no'}</td>
+    <td><span class="grade ${grade[1]}">${grade[0]}</span>${notes.length ? `<div class="hint" style="margin:2px 0 0">${notes.join('; ')}</div>` : ''}</td>
+    <td><a href="${url}" download="${name.replace(/[^\w.-]+/g, '_')}.webm" style="color:var(--blue)">Save</a></td>`;
+  tr.querySelector('b').textContent = name;
+  tb.appendChild(tr);
+}
+
+$('start').onclick = start;
+$('stop').onclick = stop;
+$('monitor').onclick = toggleMonitor;
+$('resetPeak').onclick = () => { resetPeak(); floorEst = null; voiceEst = -Infinity; };
+$('rec').onclick = record;
+$('device').onchange = () => { if (stream) start(); };
+['ns', 'ec', 'agc'].forEach(id => $(id).onchange = () => { if (stream) start(); });
+navigator.mediaDevices?.addEventListener('devicechange', () => listDevices($('device').value));
+</script>
+</body>
+</html>

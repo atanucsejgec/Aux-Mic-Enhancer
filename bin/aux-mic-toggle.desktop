@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Aux Mic Enhance (on/off)
+Comment=Switch noise suppression, echo cancellation and auto gain for the aux mic on or off
+Exec=sh -c '$HOME/.local/bin/aux-mic-toggle'
+Icon=audio-input-microphone
+Terminal=false
+Categories=AudioVideo;Audio;
+Actions=On;Off;
+
+[Desktop Action On]
+Name=Turn on
+Exec=sh -c '$HOME/.local/bin/aux-mic-toggle on'
+
+[Desktop Action Off]
+Name=Turn off
+Exec=sh -c '$HOME/.local/bin/aux-mic-toggle off'
