@@ -57,6 +57,12 @@ automatically. **Switch it on before joining a call.** If you switch mid-call, p
 In the meeting app: set its own noise reduction to **Low/Auto** (cleaning twice can sound robotic), and in Zoom turn
 "Original sound" off.
 
+## Screen text (Page Down)
+
+Press **Page Down** to freeze the screen and pick any text on it, like Google Lens: drag over words, then
+press Ctrl+C. It runs `~/.local/bin/screen-lens`, which is a separate project
+(`~/Desktop/Google Lens alike feature for Laptop`, install it with its `install.sh`).
+
 ## Voice typing (Page Up)
 
 Press **Page Up** in any app, speak, and the text is typed where your cursor is. Press **Page Up** again to stop.

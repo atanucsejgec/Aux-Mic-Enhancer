@@ -105,6 +105,11 @@ if [ -n "$WHISPER_DIR" ] && [ -x "$WHISPER_DIR/bin/whisper-cli" ] && ls "$WHISPE
   fi
   sed -i "s|^#\?\s*WHISPER_DIR=.*|WHISPER_DIR=\"$WHISPER_DIR\"|" "$VT_CONF"
   say "Voice typing: Whisper found in $WHISPER_DIR (settings: $VT_CONF)"
+  if [ -x "$WHISPER_DIR/bin/whisper-server" ]; then
+    say "Voice typing: whisper-server found: fast mode (~0.3 s per phrase)"
+  else
+    warn "Voice typing: no whisper-server in $WHISPER_DIR/bin: works, but slower (~1.6 s per phrase). See voice-type/README.md to build it."
+  fi
 else
   warn "Voice typing: whisper.cpp not found. Build it (see voice-type/README.md), then re-run: ./install.sh --whisper-dir <folder>"
 fi

@@ -1,8 +1,11 @@
-// Aux Mic Enhance: GNOME top-bar button + Page Up voice typing.
+// Aux Mic Enhance: GNOME top-bar button + Page Up voice typing + Page Down screen text (Screen Lens).
 //
 //  * Click the mic icon  -> switch the enhanced aux mic on/off (runs ~/.local/bin/aux-mic-toggle).
 //  * Press Page Up        -> start voice typing: runs ~/.local/bin/voice-type and types every phrase
 //                            it hears into the focused window. Press Page Up again to stop.
+//  * Press Page Down      -> take a screenshot of the whole screen and open ~/.local/bin/screen-lens on it:
+//                            all the text on screen becomes selectable, like Google Lens. Page Down again
+//                            (or Esc) closes it.
 //
 // Icon colours: grey = off, green = enhanced mic on, red = voice typing (listening),
 // orange = voice typing (turning speech into text).
@@ -17,11 +20,15 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
+Gio._promisify(Shell.Screenshot.prototype, 'screenshot');
+
 const UNIT_NAME = 'aux-mic-enhanced.service';
 const HOME_BIN = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin']);
 const TOGGLE = GLib.build_filenamev([HOME_BIN, 'aux-mic-toggle']);
 const VOICE_TYPE = GLib.build_filenamev([HOME_BIN, 'voice-type']);
+const SCREEN_LENS = GLib.build_filenamev([HOME_BIN, 'screen-lens']);
 const HOTKEY = 'Page_Up';
+const LENS_HOTKEY = 'Page_Down';
 const STATE_CLASSES = ['aux-mic-on', 'aux-mic-off', 'aux-mic-listening', 'aux-mic-busy'];
 
 const Indicator = GObject.registerClass(
@@ -35,6 +42,8 @@ class AuxMicIndicator extends PanelMenu.Button {
         this._dictation = null;      // {proc, stdout, cancel}
         this._dictState = null;      // 'listening' | 'transcribing'
         this._typedOnce = false;
+        this._lens = null;           // running screen-lens process
+        this._lensBusy = false;      // screenshot being taken
 
         this.connect('button-press-event', () => { this._onClick(); return Clutter.EVENT_STOP; });
         this.connect('touch-event', (_a, ev) => {
@@ -52,28 +61,63 @@ class AuxMicIndicator extends PanelMenu.Button {
         this._grabHotkey();
     }
 
-    // ---------- Page Up ----------
+    // ---------- Page Up / Page Down ----------
     _grabHotkey() {
-        this._action = global.display.grab_accelerator(HOTKEY, Meta.KeyBindingFlags.NONE);
-        if (this._action === Meta.KeyBindingAction.NONE) {
-            Main.notify('Aux Mic Enhance', `Could not take over the ${HOTKEY} key (another app is using it).`);
-            return;
+        this._actions = new Map();   // action id -> handler
+        for (const [key, handler] of [[HOTKEY, () => this._toggleDictation()], [LENS_HOTKEY, () => this._toggleLens()]]) {
+            const action = global.display.grab_accelerator(key, Meta.KeyBindingFlags.NONE);
+            if (action === Meta.KeyBindingAction.NONE) {
+                Main.notify('Aux Mic Enhance', `Could not take over the ${key} key (another app is using it).`);
+                continue;
+            }
+            Main.wm.allowKeybinding(Meta.external_binding_name_for_action(action),
+                Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW | Shell.ActionMode.POPUP);
+            this._actions.set(action, handler);
         }
-        Main.wm.allowKeybinding(Meta.external_binding_name_for_action(this._action),
-            Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW | Shell.ActionMode.POPUP);
         this._accelId = global.display.connect('accelerator-activated', (_d, action) => {
-            if (action === this._action) this._toggleDictation();
+            this._actions.get(action)?.();
         });
     }
 
     _releaseHotkey() {
         if (this._accelId) global.display.disconnect(this._accelId);
         this._accelId = 0;
-        if (this._action && this._action !== Meta.KeyBindingAction.NONE) {
-            Main.wm.allowKeybinding(Meta.external_binding_name_for_action(this._action), Shell.ActionMode.NONE);
-            global.display.ungrab_accelerator(this._action);
+        for (const action of this._actions?.keys() ?? []) {
+            Main.wm.allowKeybinding(Meta.external_binding_name_for_action(action), Shell.ActionMode.NONE);
+            global.display.ungrab_accelerator(action);
         }
-        this._action = 0;
+        this._actions = null;
+    }
+
+    // ---------- screen text (Page Down) ----------
+    _toggleLens() {
+        if (this._lens) { this._lens.send_signal(15); return; }   // Page Down again closes it
+        if (!this._lensBusy) this._startLens().catch(e => Main.notify('Screen Lens', e.message));
+    }
+
+    async _startLens() {
+        if (!GLib.file_test(SCREEN_LENS, GLib.FileTest.IS_EXECUTABLE))
+            throw new Error(`${SCREEN_LENS} is not installed (run install.sh in the Screen Lens folder).`);
+        this._lensBusy = true;
+        try {
+            // whole screen, without the mouse pointer; screen-lens deletes the file once it has read it
+            const path = GLib.build_filenamev([GLib.get_user_runtime_dir(), `screen-lens-${Date.now()}.png`]);
+            const stream = Gio.File.new_for_path(path).replace(null, false, Gio.FileCreateFlags.PRIVATE, null);
+            try {
+                await new Shell.Screenshot().screenshot(false, stream);
+            } finally {
+                stream.close(null);
+            }
+            const proc = Gio.Subprocess.new([SCREEN_LENS, path, '--delete'],
+                Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
+            this._lens = proc;
+            proc.wait_async(null, () => {
+                if (this._lens === proc) this._lens = null;
+                if (GLib.file_test(path, GLib.FileTest.EXISTS)) GLib.unlink(path);
+            });
+        } finally {
+            this._lensBusy = false;
+        }
     }
 
     // ---------- voice typing ----------
@@ -225,6 +269,8 @@ class AuxMicIndicator extends PanelMenu.Button {
             this._dictation.proc.send_signal(15);
             this._dictation = null;
         }
+        this._lens?.send_signal(15);
+        this._lens = null;
         if (this._sub) Gio.DBus.session.signal_unsubscribe(this._sub);
         this._sub = null;
         this._vkbd = null;

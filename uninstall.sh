@@ -2,7 +2,7 @@
 # Remove Aux Mic Enhance for the current user. Your mic goes back to normal.
 set -u
 EXT_UUID="aux-mic-enhance@local"
-systemctl --user stop aux-mic-enhanced 2>/dev/null
+systemctl --user stop aux-mic-enhanced voice-type-server voice-type-server-idle.timer 2>/dev/null
 rm -f "$HOME/.config/pipewire/aux-mic-enhanced.conf" \
       "$HOME/.config/pipewire/pipewire.conf.d/60-aux-mic-enhanced.conf" \
       "$HOME/.config/systemd/user/aux-mic-enhanced.service" \

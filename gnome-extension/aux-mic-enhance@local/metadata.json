@@ -1,6 +1,6 @@
 {
   "uuid": "aux-mic-enhance@local",
   "name": "Aux Mic Enhance",
-  "description": "One-click top-bar switch for the enhanced aux mic (noise suppression, echo cancellation, auto gain).",
+  "description": "One-click top-bar switch for the enhanced aux mic, Page Up voice typing, and Page Down screen text (copy any text on screen, like Google Lens).",
   "shell-version": ["46", "47", "48", "49", "50"]
 }
