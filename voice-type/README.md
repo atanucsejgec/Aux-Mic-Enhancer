@@ -41,12 +41,12 @@ The auto-stop is **only for voice typing**. Meetings are never timed out:
 After pressing Page Up, wait for the icon background to flash **red** once (2 seconds), then speak. While it is orange the mic is still
 opening and words would be lost.
 
-**Ready at once the second time:** opening the mic takes about 3 s, mostly waiting for the jack's switch-on pop
-to fade. So after you stop, the mic stays open for `VOICE_MIC_LINGER_S` seconds (default 45) and a new Page Up in
-that time is ready immediately. Meanwhile nothing is recorded, saved or transcribed: the sound is thrown away. Then
-the mic is switched off, unless a meeting app has started to use it. A click on the top-bar icon (or
-`aux-mic-toggle`) always wins and cancels the pending switch-off. During those seconds the top-bar icon shows the
-mic as on, and GNOME shows its microphone indicator. Set `VOICE_MIC_LINGER_S=0` to close the mic straight away.
+**Ready at once the second time (off by default):** the mic closes as soon as you stop. Opening it again takes
+about 3 s, mostly waiting for the jack's switch-on pop to fade. With `VOICE_MIC_LINGER_S=45` the mic stays open for
+45 seconds after you stop, and a new Page Up in that time is ready immediately. Meanwhile nothing is recorded, saved
+or transcribed: the sound is thrown away. Then the mic is switched off, unless a meeting app has started to use it.
+A click on the top-bar icon (or `aux-mic-toggle`) always wins and cancels the pending switch-off. During those
+seconds the top-bar icon shows the mic as on, and GNOME shows its microphone indicator.
 This only happens when voice typing switched the mic on itself.
 
 Pressing Page Up twice by accident, or holding it down, is harmless: it stops cleanly and the mic is closed.
@@ -114,7 +114,7 @@ Try the engine alone in a terminal: `voice-type` (speak, then press Ctrl+C). Tes
 | `VOICE_MIN_PEAK_DB` | `-30` | a phrase must reach this loudness, else it's noise. Lower it (e.g. `-38`) if quiet speech is ignored |
 | `VOICE_MIN_SPEECH_MS` | `300` | minimum voiced sound in a phrase |
 | `VOICE_IDLE_STOP_S` | `60` | stop by itself after this many seconds with **no words typed**; `0` = never |
-| `VOICE_MIC_LINGER_S` | `45` | keep the mic open this long after dictation; `0` = close at once |
+| `VOICE_MIC_LINGER_S` | `0` | keep the mic open this many seconds after dictation; `0` = close at once |
 | `VOICE_WORDS_FILE` | `~/.config/voice-type-words.txt` | your own words, one per line |
 | `VOICE_PROMPT` | `1` | give Whisper your words and the previous phrase as a hint |
 | `VOICE_COMMANDS` | `1` | spoken commands ("new line", "new paragraph", "scratch that", "enter") |

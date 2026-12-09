@@ -27,7 +27,7 @@ Settings come from environment variables or ~/.config/voice-type.conf (KEY=value
     VOICE_MIN_SPEECH_MS  a phrase needs this much voiced sound (default 300)
     VOICE_IDLE_STOP_S    stop by itself after this many seconds without typed text (default 60, 0 = never)
     VOICE_MIC_LINGER_S   keep the mic open this long after dictation, so the next Page Up is ready
-                         at once (default 45, 0 = close it straight away)
+                         at once, e.g. 45 (default 0 = close it straight away)
     VOICE_WORDS_FILE     your own words, one per line (default ~/.config/voice-type-words.txt)
     VOICE_PROMPT     1 = give Whisper your words and the previous phrase as context (default 1)
     VOICE_COMMANDS   1 = obey "new line", "new paragraph", "scratch that", "enter" (default 1)
@@ -102,7 +102,7 @@ def load_settings():
     s.setdefault("VOICE_SERVER", "1")
     s.setdefault("VOICE_SERVER_PORT", "8178")
     s.setdefault("VOICE_SERVER_IDLE_MIN", "10")
-    s.setdefault("VOICE_MIC_LINGER_S", "45")
+    s.setdefault("VOICE_MIC_LINGER_S", "0")
     s.setdefault("VOICE_WORDS_FILE", os.path.expanduser("~/.config/voice-type-words.txt"))
     s.setdefault("VOICE_PROMPT", "1")
     s.setdefault("VOICE_COMMANDS", "1")
@@ -794,8 +794,8 @@ def switch_off_unless_used():
 
 
 def release_mic(cfg, mic_was_used):
-    """After a dictation that switched the enhanced mic on: keep it open for a moment, then off."""
-    seconds = int(number(cfg, "VOICE_MIC_LINGER_S", 45))
+    """After a dictation that switched the enhanced mic on: off again (VOICE_MIC_LINGER_S: a moment later)."""
+    seconds = int(number(cfg, "VOICE_MIC_LINGER_S", 0))
     if mic_was_used and seconds > 0 and enhance_is_on():
         subprocess.run(["systemctl", "--user", "reset-failed", LINGER_UNIT], stderr=subprocess.DEVNULL)
         r = subprocess.run(["systemd-run", "--user", "--quiet", f"--unit={LINGER_UNIT}", "--collect",

@@ -25,9 +25,9 @@ VOICE_PAUSE_MS=700
 # Stop voice typing by itself after this many seconds with no words typed (0 = never)
 #VOICE_IDLE_STOP_S=60
 # Keep the mic open this many seconds after voice typing stops, so that the next Page Up is ready at once
-# (no 3 s wait for the jack's switch-on pop). Nothing is recorded or transcribed meanwhile. 0 = close at once.
+# (e.g. 45; no 3 s wait for the jack's switch-on pop). Nothing is recorded or transcribed meanwhile. 0 (the default) = close at once.
 # Only when voice typing switched the mic on itself; it is never switched off under a meeting.
-#VOICE_MIC_LINGER_S=45
+#VOICE_MIC_LINGER_S=0
 # Your own words (names, products, technical terms), one per line: Whisper then spells them your way
 #VOICE_WORDS_FILE="$HOME/.config/voice-type-words.txt"
 # 1 = give Whisper your words and the previous phrase as a hint (better spelling and punctuation)

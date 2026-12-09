@@ -84,7 +84,8 @@ The installer finds whisper.cpp automatically, or pass `--whisper-dir <folder>`.
 - Say **"new line"**, **"new paragraph"**, **"scratch that"** (deletes the last phrase) or **"enter"** (presses the
   Enter key) on their own, after a short pause.
 - Put names and technical terms in `~/.config/voice-type-words.txt`, one per line, and they are spelled your way.
-- After you stop, the mic stays open for 45 seconds, so the next Page Up is ready at once.
+- The mic switches off as soon as you stop. To keep it open for a moment, so the next Page Up is ready at once, set
+  `VOICE_MIC_LINGER_S=45` in `~/.config/voice-type.conf`.
 
 ## Test your mic
 

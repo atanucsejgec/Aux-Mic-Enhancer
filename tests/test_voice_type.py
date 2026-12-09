@@ -219,7 +219,7 @@ class Settings(unittest.TestCase):
                 os.environ.clear()
                 os.environ.update(old)
             self.assertEqual(cfg["WHISPER_DIR"], home + "/w")
-            self.assertEqual(cfg["VOICE_MIC_LINGER_S"], "45")
+            self.assertEqual(cfg["VOICE_MIC_LINGER_S"], "0")
             self.assertEqual(cfg["VOICE_NEWLINE_KEY"], "shift-enter")
             self.assertEqual(vt.number(cfg, "VOICE_PAUSE_MS", 700), 700.0)      # "abc" does not crash it
             self.assertEqual(vt.number(cfg, "VOICE_IDLE_STOP_S", 60), 60.0)
@@ -575,23 +575,23 @@ class Engine(unittest.TestCase):
             self.assertFalse(subprocess.run(["pgrep", "-f", os.path.join(self.bin, "pw-record")],
                                             capture_output=True).stdout, "the recorder is still running")
 
-    def test_early_stop_switches_off_at_once_and_normal_stop_lingers(self):
-        log = self.stop_after(0.1, STUB_TOGGLE_SLEEP="0.5")       # never got as far as listening
+    def test_with_linger_early_stop_switches_off_at_once_and_normal_stop_lingers(self):
+        log = self.stop_after(0.1, STUB_TOGGLE_SLEEP="0.5", VOICE_MIC_LINGER_S="45")       # never got as far as listening
         self.assertTrue([l for l in log if l.startswith("aux-mic-toggle off")], log)
         self.assertFalse([l for l in log if "voice-type-mic-linger" in l and "systemd-run" in l], log)
         open(self.log, "w").close()
-        log = self.stop_after(0.3, wait_for="STATUS listening")
+        log = self.stop_after(0.3, wait_for="STATUS listening", VOICE_MIC_LINGER_S="45")
         linger = [l for l in log if "systemd-run" in l and "--unit=voice-type-mic-linger" in l]
         self.assertTrue(linger and linger[0].endswith("--linger 45"), log)
         self.assertFalse([l for l in log if l.startswith("aux-mic-toggle off")], log)
 
-    def test_linger_can_be_switched_off_and_respects_a_meeting(self):
-        log = self.stop_after(0.3, wait_for="STATUS listening", VOICE_MIC_LINGER_S="0")
+    def test_mic_goes_off_at_once_by_default_and_respects_a_meeting(self):
+        log = self.stop_after(0.3, wait_for="STATUS listening")
         self.assertTrue([l for l in log if l.startswith("aux-mic-toggle off")], log)
         self.assertFalse([l for l in log if "systemd-run" in l], log)
         open(self.log, "w").close(); os.remove(self.state + "/enhance-on") if os.path.exists(self.state + "/enhance-on") else None
         open(self.state + "/meeting", "w").close()               # a meeting app records from the enhanced mic
-        log = self.stop_after(0.3, wait_for="STATUS listening", VOICE_MIC_LINGER_S="0")
+        log = self.stop_after(0.3, wait_for="STATUS listening")
         self.assertFalse([l for l in log if l.startswith("aux-mic-toggle off")], log)
 
     def test_mic_that_was_already_on_is_left_alone(self):
@@ -602,7 +602,7 @@ class Engine(unittest.TestCase):
     def test_new_dictation_cancels_the_pending_switch_off(self):
         open(self.state + "/enhance-on", "w").close()
         open(self.state + "/linger-on", "w").close()             # a dictation ended a moment ago
-        log = self.stop_after(0.3, wait_for="STATUS listening")
+        log = self.stop_after(0.3, wait_for="STATUS listening", VOICE_MIC_LINGER_S="45")
         self.assertIn("systemctl --user stop voice-type-mic-linger.service", log)
         self.assertFalse([l for l in log if l.startswith("aux-mic-toggle")], log)   # no pop: the mic stayed open
         self.assertTrue([l for l in log if "systemd-run" in l and "--unit=voice-type-mic-linger" in l], log)   # ours again
