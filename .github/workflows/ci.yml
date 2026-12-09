@@ -20,7 +20,7 @@ jobs:
         run: node --input-type=module --check < "gnome-extension/aux-mic-enhance@local/extension.js"
       - name: Extension metadata is valid JSON
         run: python3 -c 'import json; json.load(open("gnome-extension/aux-mic-enhance@local/metadata.json"))'
-      - name: Tests (no GPU, no microphone: every outside program is a stand-in)
+      - name: Tests (no GPU or microphone needed)
         env:
           TEST_REAL_TOGGLE: "1"
         run: python3 -m unittest discover -s tests -v
