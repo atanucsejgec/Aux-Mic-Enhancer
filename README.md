@@ -1,5 +1,7 @@
 # Aux Mic Enhancer
 
+<p align="center"><img src="docs/hero.svg" alt="One click on the top-bar mic icon cleans the microphone in a call: background noise drops from -52 dB to -77 dB. Page Up starts voice typing." width="100%"></p>
+
 One-click clean microphone for Google Meet, Microsoft Teams, Zoom and any other app on Linux.
 
 It takes a cheap 3.5 mm (aux) microphone and runs it through the same **WebRTC** audio processing that Chrome uses,
@@ -64,6 +66,8 @@ In the meeting app: set its own noise reduction to **Low/Auto** (cleaning twice 
 
 ### Plugging and unplugging the aux cable
 
+<p align="center"><img src="docs/jack.svg" alt="Pull the aux cable during a call and the enhanced mic switches to the built-in mic; plug it in and it switches back" width="100%"></p>
+
 This is automatic while the enhanced mic is on: with the cable in, it uses the aux mic; without it, the laptop's
 built-in mic, with the same cleanup. It switches live, even during a call or voice typing (`bin/aux-mic-jack`).
 
@@ -75,6 +79,8 @@ press Ctrl+C. It runs `~/.local/bin/screen-lens`, which is a separate project
 Without Screen Lens, Page Down stays a normal key. After installing it, log out and back in once.
 
 ## Voice typing (Page Up)
+
+<p align="center"><img src="docs/voice.svg" alt="Press Page Up and speak: whisper.cpp on your GPU types each phrase where your cursor is" width="100%"></p>
 
 Press **Page Up** in any app, speak, and the text is typed where your cursor is. Press **Page Up** again to stop.
 It runs offline on your GPU with whisper.cpp, using the enhanced mic. See [voice-type/README.md](voice-type/README.md).
@@ -96,6 +102,8 @@ The installer finds whisper.cpp automatically, or pass `--whisper-dir <folder>`.
   prints a comparison table. Follow the beeps.
 
 ## How it works
+
+<p align="center"><img src="docs/cleanup.svg" alt="Five WebRTC filters clean the mic: high-pass, echo cancellation, noise suppression, transient suppression and auto gain control" width="100%"></p>
 
 ```
 aux jack ──► [ WebRTC: echo cancel + noise suppression + auto gain + high-pass ] ──► "Aux Mic (Enhanced)" ──► Meet / Teams / Zoom
