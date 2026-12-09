@@ -25,15 +25,20 @@ clipping. The voice-to-noise score went from 25 dB ("noisy") to 52 dB ("good"). 
 - The PipeWire WebRTC module (`libspa-aec-webrtc.so`): included in `libspa-0.2-modules` on Debian/Ubuntu
 - `python3` (used by the installer)
 - Optional: GNOME Shell 46–50 for the top-bar button; `ffmpeg` + `espeak-ng` for `tools/ab-test.sh`
+- Optional, for Page Up voice typing: [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and a speech model.
+  This is the one part that needs a download (about 550 MB for the model) and a build:
+  `tools/setup-whisper.sh` does it, and asks first.
 
-No sudo, no extra packages, no downloads: everything installs into your home folder.
+The enhanced mic itself needs no sudo, no extra packages and no downloads: everything installs into your home
+folder.
 
 ## Install
 
 ```bash
-git clone <your-repo-url> aux-mic-enhance
+git clone https://github.com/atanucsejgec/Aux-Mic-Enhancer.git aux-mic-enhance
 cd aux-mic-enhance
 ./install.sh            # lists your mics, suggests the aux jack one; press Enter to accept
+./install.sh --check    # any time: changes nothing, lists what is missing, broken or out of date
 ```
 
 Options: `./install.sh --list` (show mics only), `./install.sh --mic <node.name>` (no questions),
@@ -57,17 +62,29 @@ automatically. **Switch it on before joining a call.** If you switch mid-call, p
 In the meeting app: set its own noise reduction to **Low/Auto** (cleaning twice can sound robotic), and in Zoom turn
 "Original sound" off.
 
+### Plugging and unplugging the aux cable
+
+This is automatic while the enhanced mic is on: with the cable in, it uses the aux mic; without it, the laptop's
+built-in mic, with the same cleanup. It switches live, even during a call or voice typing (`bin/aux-mic-jack`).
+
 ## Screen text (Page Down)
 
 Press **Page Down** to freeze the screen and pick any text on it, like Google Lens: drag over words, then
 press Ctrl+C. It runs `~/.local/bin/screen-lens`, which is a separate project
 (`~/Desktop/Google Lens alike feature for Laptop`, install it with its `install.sh`).
+Without Screen Lens, Page Down stays a normal key. After installing it, log out and back in once.
 
 ## Voice typing (Page Up)
 
 Press **Page Up** in any app, speak, and the text is typed where your cursor is. Press **Page Up** again to stop.
 It runs offline on your GPU with whisper.cpp, using the enhanced mic. See [voice-type/README.md](voice-type/README.md).
-The installer finds whisper.cpp automatically, or pass `--whisper-dir <folder>`.
+The installer finds whisper.cpp automatically, or pass `--whisper-dir <folder>`. No whisper.cpp yet:
+`tools/setup-whisper.sh`.
+
+- Say **"new line"**, **"new paragraph"**, **"scratch that"** (deletes the last phrase) or **"enter"** (presses the
+  Enter key) on their own, after a short pause.
+- Put names and technical terms in `~/.config/voice-type-words.txt`, one per line, and they are spelled your way.
+- After you stop, the mic stays open for 45 seconds, so the next Page Up is ready at once.
 
 ## Test your mic
 
@@ -90,6 +107,9 @@ aux jack ──► [ WebRTC: echo cancel + noise suppression + auto gain + high-
   at boot: it only runs when you switch it on.
 - `bin/aux-mic-toggle`: starts/stops the service and sets the default mic. `AUX_MIC_QUIET=1` suppresses the
   desktop notification.
+- `tools/check.sh` (`./install.sh --check`): a read-only health check. `tools/setup-whisper.sh`: gets whisper.cpp.
+- `tests/`: `python3 -m unittest discover -s tests`. They need no GPU and no microphone, and run on every push
+  (`.github/workflows/ci.yml`) together with shellcheck and syntax checks.
 - `bin/aux-mic-toggle.desktop`: the app-menu launcher.
 - `gnome-extension/aux-mic-enhance@local/`: the top-bar button. It watches the systemd unit over D-Bus, so the icon
   stays correct however the service is switched.
@@ -99,12 +119,13 @@ aux jack ──► [ WebRTC: echo cancel + noise suppression + auto gain + high-
 | From this repo | Installed to |
 |---|---|
 | `config/aux-mic-enhanced.conf.in` | `~/.config/pipewire/aux-mic-enhanced.conf` |
-| `systemd/aux-mic-enhanced.service` | `~/.config/systemd/user/` |
-| `bin/aux-mic-toggle` | `~/.local/bin/` |
+| `systemd/*.service` | `~/.config/systemd/user/` |
+| `bin/aux-mic-toggle`, `bin/aux-mic-jack` | `~/.local/bin/` |
 | `bin/aux-mic-toggle.desktop` | `~/.local/share/applications/` |
 | `gnome-extension/aux-mic-enhance@local/` | `~/.local/share/gnome-shell/extensions/` |
 | `voice-type/voice-type` | `~/.local/bin/` |
 | `voice-type/voice-type.conf.example` | `~/.config/voice-type.conf` (only if missing) |
+| `voice-type/voice-type-words.example.txt` | `~/.config/voice-type-words.txt` (only if missing) |
 
 ## Modify
 

@@ -5,6 +5,9 @@ state() { systemctl --user is-active --quiet $svc && echo on || echo off; }
 want=${1:-toggle}
 [ "$want" = status ] && { echo "Aux Mic Enhance: $(state)"; exit; }
 [ "$want" = toggle ] && { [ "$(state)" = on ] && want=off || want=on; }
+# Voice typing keeps the mic open for a moment after dictation and then switches it off by itself.
+# A click or command from you wins: cancel that pending switch-off.
+[ -z "${AUX_MIC_FROM_VOICE_TYPE:-}" ] && systemctl --user stop voice-type-mic-linger.service 2>/dev/null
 if [ "$want" = on ]; then
   systemctl --user start $svc
   for _ in $(seq 50); do

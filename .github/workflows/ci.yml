@@ -1,0 +1,26 @@
+name: checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell scripts (shellcheck)
+        run: shellcheck -S warning install.sh uninstall.sh bin/aux-mic-toggle tools/ab-test.sh tools/check.sh tools/setup-whisper.sh
+      - name: Python files compile
+        run: python3 -m py_compile voice-type/voice-type bin/aux-mic-jack tests/test_voice_type.py
+      - name: GNOME extension syntax (node --check)
+        run: node --input-type=module --check < "gnome-extension/aux-mic-enhance@local/extension.js"
+      - name: Extension metadata is valid JSON
+        run: python3 -c 'import json; json.load(open("gnome-extension/aux-mic-enhance@local/metadata.json"))'
+      - name: Tests (no GPU, no microphone: every outside program is a stand-in)
+        env:
+          TEST_REAL_TOGGLE: "1"
+        run: python3 -m unittest discover -s tests -v

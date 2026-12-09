@@ -4,7 +4,12 @@
 Listens on the enhanced mic, cuts the audio at your pauses, transcribes each phrase with
 whisper.cpp on the GPU and prints one line per event on stdout:
 
-    STATUS listening | STATUS transcribing | TEXT <phrase> | ERROR <message> | STATUS stopped
+    STATUS starting | STATUS listening | STATUS transcribing | STATUS timeout | STATUS stopped
+    TEXT <phrase>            type this
+    KEY <enter|shift-enter> [count]     press this key ("new line", "new paragraph")
+    UNDO                     delete the last thing that was typed ("scratch that")
+    SUBMIT                   press the real Enter key once ("enter")
+    ERROR <message>          show this to the user
 
 The GNOME extension starts it on Page Up, types every TEXT line into the focused window and
 stops it (SIGTERM) on the next Page Up. Any phrase still being spoken is transcribed first.
@@ -12,15 +17,23 @@ stops it (SIGTERM) on the next Page Up. Any phrase still being spoken is transcr
 Run it in a terminal to test:  voice-type        (Ctrl+C to stop)
 
 Settings come from environment variables or ~/.config/voice-type.conf (KEY=value lines):
-    WHISPER_DIR      folder with bin/whisper-cli and models/   (default ~/Desktop/Whisper GPU)
+    WHISPER_DIR      folder with bin/whisper-cli and models/   (default ~/whisper)
     WHISPER_MODEL    model file      (default: first models/ggml-*.bin in WHISPER_DIR)
-    WHISPER_DEVICE   GPU number      (default 1; "cpu" = no GPU)
+    WHISPER_DEVICE   GPU number      (default 0; "cpu" = no GPU)
     VOICE_LANG       language code   (default en; "auto" to detect)
     VOICE_SOURCE     PipeWire source (default aux_mic_enhanced, falls back to the default mic)
     VOICE_PAUSE_MS   pause that ends a phrase (default 700)
     VOICE_MIN_PEAK_DB    a phrase must get at least this loud, else it is noise (default -30)
     VOICE_MIN_SPEECH_MS  a phrase needs this much voiced sound (default 300)
     VOICE_IDLE_STOP_S    stop by itself after this many seconds without typed text (default 60, 0 = never)
+    VOICE_MIC_LINGER_S   keep the mic open this long after dictation, so the next Page Up is ready
+                         at once (default 45, 0 = close it straight away)
+    VOICE_WORDS_FILE     your own words, one per line (default ~/.config/voice-type-words.txt)
+    VOICE_PROMPT     1 = give Whisper your words and the previous phrase as context (default 1)
+    VOICE_COMMANDS   1 = obey "new line", "new paragraph", "scratch that", "enter" (default 1)
+    VOICE_NEED_VOICE 1 = sound without a voice in it (hiss, fan, clicks) is never sent to Whisper (default 1).
+                     Set 0 if you dictate in a whisper
+    VOICE_NEWLINE_KEY    key for "new line": shift-enter (default; never sends a chat message) or enter
     VOICE_DEBUG=1    print why each phrase was kept or ignored (stderr)
     VOICE_INPUT_FILE testing only: read this audio file instead of the mic
     VOICE_INPUT_REALTIME=1  testing only: play that file at real speed (like a live mic)
@@ -31,41 +44,94 @@ Settings come from environment variables or ~/.config/voice-type.conf (KEY=value
 Server: if WHISPER_DIR/bin/whisper-server exists it is started as the systemd user unit
 "voice-type-server" and stopped by the timer "voice-type-server-idle" after the idle time.
 If it can't be used, whisper-cli is used for every phrase instead (slower, ~1.6 s).
+
+"voice-type --linger N" is used internally: it keeps the mic open for N seconds after a dictation
+(the sound is thrown away, nothing is saved or transcribed) and then switches the enhanced mic off.
 """
-import array, glob, math, os, re, queue, shutil, signal, subprocess, sys, tempfile, threading, time, uuid, wave
-import urllib.request
+import signal
+import threading
+
+STOPPING = threading.Event()        # Page Up again / Ctrl+C
+ON_STOP = []                        # things to do the moment a stop is asked for
+
+
+def _stop_signal(*_):
+    STOPPING.set()
+    for f in list(ON_STOP):
+        try:
+            f()
+        except Exception:                                # noqa: BLE001
+            pass
+
+
+if __name__ == "__main__":
+    # First thing, before the slower imports: a stop that arrives early must still clean up.
+    signal.signal(signal.SIGTERM, _stop_signal)
+    signal.signal(signal.SIGINT, _stop_signal)
+
+import array, collections, glob, json, math, os, re, queue, shutil, subprocess, sys, tempfile, time, uuid, wave  # noqa: E402,E401
+import urllib.request  # noqa: E402
 
 RATE = 16000
 FRAME = 480                      # 30 ms
 BYTES_PER_FRAME = FRAME * 2
+CONF = "~/.config/voice-type.conf"
+ENHANCED = "aux_mic_enhanced"
+ENHANCE_UNIT = "aux-mic-enhanced"
+SERVER_UNIT = "voice-type-server"
+IDLE_UNIT = "voice-type-server-idle"
+LINGER_UNIT = "voice-type-mic-linger"
 
 
 def load_settings():
     s = {}
-    path = os.path.expanduser("~/.config/voice-type.conf")
+    path = os.path.expanduser(CONF)
     if os.path.exists(path):
-        for line in open(path, encoding="utf-8"):
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                s[k.strip()] = os.path.expandvars(os.path.expanduser(v.strip().strip('"').strip("'")))
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    s[k.strip()] = os.path.expandvars(os.path.expanduser(v.strip().strip('"').strip("'")))
     s.update({k: v for k, v in os.environ.items() if k.startswith(("WHISPER_", "VOICE_"))})
-    s.setdefault("WHISPER_DIR", os.path.expanduser("~/Desktop/Whisper GPU"))
-    s.setdefault("WHISPER_DEVICE", "1")
+    s.setdefault("WHISPER_DIR", os.path.expanduser("~/whisper"))
+    s.setdefault("WHISPER_DEVICE", "0")
     s.setdefault("VOICE_LANG", "en")
-    s.setdefault("VOICE_SOURCE", "aux_mic_enhanced")
+    s.setdefault("VOICE_SOURCE", ENHANCED)
     s.setdefault("VOICE_PAUSE_MS", "700")
     s.setdefault("VOICE_SERVER", "1")
     s.setdefault("VOICE_SERVER_PORT", "8178")
     s.setdefault("VOICE_SERVER_IDLE_MIN", "10")
-    if "WHISPER_MODEL" not in s:
+    s.setdefault("VOICE_MIC_LINGER_S", "45")
+    s.setdefault("VOICE_WORDS_FILE", os.path.expanduser("~/.config/voice-type-words.txt"))
+    s.setdefault("VOICE_PROMPT", "1")
+    s.setdefault("VOICE_COMMANDS", "1")
+    s.setdefault("VOICE_NEED_VOICE", "1")
+    s.setdefault("VOICE_NEWLINE_KEY", "shift-enter")
+    if not s.get("WHISPER_MODEL"):
         models = sorted(glob.glob(os.path.join(s["WHISPER_DIR"], "models", "ggml-*.bin")))
         s["WHISPER_MODEL"] = models[0] if models else ""
     return s
 
 
+def number(cfg, key, default):
+    """A numeric setting; a typing mistake in the settings file must not stop voice typing."""
+    try:
+        return float(cfg.get(key, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
 def say(kind, msg=""):
-    print(f"{kind} {msg}".rstrip(), flush=True)
+    try:
+        print(f"{kind} {msg}".rstrip(), flush=True)
+    except (BrokenPipeError, ValueError):
+        _stop_signal()                                   # nobody is reading any more: wind down
+
+
+def debug(msg):
+    if os.environ.get("VOICE_DEBUG"):
+        print(f"DEBUG {msg}", file=sys.stderr, flush=True)
 
 
 def db(samples):
@@ -78,39 +144,180 @@ def db(samples):
     return 20 * math.log10(rms) if rms > 0 else -100.0
 
 
-# Whisper invents these on clips with no real speech (breath, clicks, noise).
-# If a whole phrase is only one of these, it is dropped. (Saying just "thank you" on its own is lost too.)
-HALLUCINATIONS = {
-    "you", "thank you", "thank you very much", "thanks", "thanks for watching", "thank you for watching",
-    "thank you so much for watching", "please subscribe", "subscribe", "bye", "bye bye", "goodbye", "okay",
-    "ok", "yeah", "yes", "no", "so", "oh", "um", "uh", "hmm", "mm", "i'm", "the end", "music", "silence",
-    "blank audio", "applause", "laughter", "",
+# ---- fake text ---------------------------------------------------------------------------
+# Whisper invents text on clips with no real speech (breath, clicks, noise). Three groups:
+#  NEVER   nobody dictates these on their own: always dropped.
+#  STRICT  "thank you": Whisper's favourite on silence. Typed only with strong proof of a real voice.
+#  SOFT    real one-word answers ("yes", "no", "okay"...). Typed if the clip really contains a voice.
+NEVER = {
+    "", "you", "thanks for watching", "thank you for watching", "thank you so much for watching",
+    "thanks for watching everyone", "please subscribe", "subscribe", "like and subscribe", "the end",
+    "music", "silence", "blank audio", "applause", "laughter", "so", "oh", "um", "uh", "hmm", "mm", "i'm",
+    "see you next time", "see you in the next video", "subtitles by the amara org community",
+    "sous titrage société radio canada", "sous titrage st' 501",
 }
+STRICT = {"thank you", "thank you very much", "thank you so much"}
+SOFT = {"thanks", "bye", "bye bye", "goodbye", "okay", "ok", "yeah", "yes", "no"}
+# measured (docs/TEST-RESULTS.md): synthesiser words 160-400 ms of voice; noise, clicks, hum, silence 0
+SOFT_VOICE_MS, SOFT_RUN_MS, SOFT_WORD_P = 120, 60, 0.40
+STRICT_VOICE_MS, STRICT_RUN_MS, STRICT_WORD_P = 200, 100, 0.55
+ANY_VOICE_MS = 60                                       # every phrase needs this much voice to reach Whisper at all
 
 
 def normalise(text):
-    return re.sub(r"[^\w' ]+", " ", text.lower()).split()
+    return re.sub(r"[^\w' ]+", " ", text.lower().replace("’", "'")).split()
+
+
+def fake_group(text):
+    """'never', 'strict', 'soft' if the whole phrase is a typical made-up one (also repeated), else None."""
+    words = normalise(text)
+    units = [words]
+    for n in (1, 2, 3, 4):                               # "Thank you. Thank you. Thank you."
+        if len(words) >= 2 * n and len(words) % n == 0 and words == words[:n] * (len(words) // n):
+            units.append(words[:n])
+    found = set()
+    for u in units:
+        t = " ".join(u)
+        for name, group in (("never", NEVER), ("strict", STRICT), ("soft", SOFT)):
+            if t in group:
+                found.add(name)
+    for name in ("never", "strict", "soft"):             # the most suspicious group wins
+        if name in found:
+            return name
+    return None
 
 
 def is_hallucination(text):
-    words = normalise(text)
-    if " ".join(words) in HALLUCINATIONS:
-        return True
-    # the same short phrase repeated ("Thank you. Thank you. Thank you.")
-    for n in (1, 2, 3):
-        if len(words) >= 2 * n and len(words) % n == 0 and words == words[:n] * (len(words) // n) \
-                and " ".join(words[:n]) in HALLUCINATIONS:
-            return True
-    return False
+    """Without any proof of a real voice, would this phrase be dropped?"""
+    return fake_group(text) is not None
 
 
-SERVER_UNIT = "voice-type-server"
-IDLE_UNIT = "voice-type-server-idle"
+def voice_evidence(pcm, enough_ms=None):
+    """How much of a 16 kHz mono s16 clip sounds like a human voice: (total ms, longest run ms).
+    With enough_ms it stops looking as soon as that much voice was found (quick on real speech).
+
+    A voice has a clear pitch (80-360 Hz) AND sound above the bass. Hiss, fans, breath, clicks and
+    keyboard noise have no pitch; mains hum and jack thumps have no sound above the bass.
+    Plain Python, about 15 ms of work per second of sound; only used on short doubtful phrases.
+    """
+    s = array.array("h", pcm[:len(pcm) // 2 * 2])
+    n4 = len(s) // 4
+    x = [s[4 * i] + s[4 * i + 1] + s[4 * i + 2] + s[4 * i + 3] for i in range(n4)]     # 4 kHz
+    d = [0] + [x[i] - x[i - 1] for i in range(1, n4)]                               # removes rumble and drift
+    win, hop, lo, hi = 160, 80, 11, 50                                              # 40 ms window, 20 ms step
+    quiet = (32768 * 10 ** (-50 / 20)) ** 2
+
+    def overtones(t):
+        """The brighter part decides: a low "hello" is mostly bass, but unlike a hum never all of it."""
+        return sorted(t)[int(len(t) * 0.8)] >= 0.012
+
+    flags, treble = [], []
+    for st in range(0, n4 - win - hi, hop):
+        raw = s[st * 4:(st + win) * 4]
+        energy = sum(v * v for v in raw)
+        if energy / len(raw) < quiet:                                               # below -50 dB
+            flags.append(False)
+            continue
+        hf = sum((raw[i] - raw[i - 1]) ** 2 for i in range(1, len(raw))) / energy
+        a = d[st:st + win]
+        ea = sum(v * v for v in a)
+        best = 0.0
+        if ea and 0.004 <= hf <= 1.0:                                               # not only bass, not only hiss
+            for lag in range(lo, hi + 1):
+                b = d[st + lag:st + lag + win]
+                c = sum(p * q for p, q in zip(a, b))
+                if c > 0:
+                    eb = sum(v * v for v in b)
+                    if eb:
+                        best = max(best, c / math.sqrt(ea * eb))
+        flags.append(best >= 0.5)
+        if best >= 0.5:
+            treble.append(hf)
+            if enough_ms and len(treble) * 20 >= enough_ms and overtones(treble):
+                break
+    if not treble or not overtones(treble):                                         # a steady hum, not a voice
+        return 0, 0
+    run = longest = 0
+    for f in flags:
+        run = run + 1 if f else 0
+        longest = max(longest, run)
+    return len(treble) * 20, longest * 20
 
 
-def debug(msg):
-    if os.environ.get("VOICE_DEBUG"):
-        print(f"DEBUG {msg}", file=sys.stderr, flush=True)
+def keep_phrase(text, pcm, word_p=None):
+    """(type it?, why). word_p = Whisper's own confidence in the first word, when the server gives it."""
+    group = fake_group(text)
+    if group is None:
+        return True, "normal text"
+    if group == "never":
+        return False, "made-up phrase"
+    total, longest = voice_evidence(pcm)
+    need = (STRICT_VOICE_MS, STRICT_RUN_MS, STRICT_WORD_P) if group == "strict" else \
+           (SOFT_VOICE_MS, SOFT_RUN_MS, SOFT_WORD_P)
+    why = f"{group}: voice {total} ms (longest {longest} ms), word confidence {word_p}"
+    if total < need[0] or longest < need[1]:
+        return False, why + " -> no real voice"
+    if word_p is not None and word_p < need[2]:
+        return False, why + " -> Whisper was guessing"
+    return True, why
+
+
+# ---- your own words + the previous phrase, as a hint for Whisper ----------------------------
+WORDS_MAX, PREVIOUS_MAX = 400, 200                      # characters; Whisper reads at most ~220 tokens
+
+
+def load_words(path):
+    """One word or name per line; '#' starts a comment. Returns a short 'a, b, c.' string."""
+    words, size = [], 0
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                w = " ".join(line.split("#", 1)[0].split())
+                if w and w not in words and size + len(w) + 2 <= WORDS_MAX:
+                    words.append(w)
+                    size += len(w) + 2
+    except (OSError, UnicodeDecodeError):
+        pass
+    return ", ".join(words) + "." if words else ""
+
+
+def build_prompt(words, previous):
+    previous = previous[-PREVIOUS_MAX:]
+    if len(previous) == PREVIOUS_MAX and " " in previous:
+        previous = previous.split(" ", 1)[1]             # don't start in the middle of a word
+    return " ".join(p for p in (words, previous) if p)
+
+
+def echoes_prompt(text, prompt):
+    """On noise Whisper tends to repeat the hint it was given. True if the text is just a piece of it."""
+    out, hint = normalise(text), normalise(prompt)
+    if not out or not hint:
+        return False
+    n = len(out)
+    return any(hint[i:i + n] == out for i in range(len(hint) - n + 1))
+
+
+# ---- spoken commands (only when they are the whole phrase) ------------------------------------
+COMMANDS = {
+    "new line": "line", "newline": "line", "next line": "line",
+    "new paragraph": "paragraph", "next paragraph": "paragraph",
+    "scratch that": "undo",
+    "enter": "submit",          # the real Enter key: sends the chat message, runs the command line
+}
+
+
+def command_for(text):
+    return COMMANDS.get(" ".join(normalise(text)))
+
+
+PLAIN = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "–": "-", "—": "-",
+                       "…": "...", " ": " "})
+
+
+def clean_text(out):
+    text = " ".join(out.split()).strip()
+    text = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", text).strip()     # [BLANK_AUDIO], (music) ...
+    return " ".join(text.translate(PLAIN).split())               # only characters every keyboard layout has
 
 
 def post_wav(url, path, fields, timeout=60):
@@ -134,25 +341,93 @@ def write_wav(path, pcm):
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE); w.writeframes(pcm)
 
 
+def systemctl(*args):
+    return subprocess.run(["systemctl", "--user", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class WhisperError(Exception):
+    pass
+
+
+def gpu_names(text):
+    """[(number, name)] from whisper.cpp's "ggml_vulkan: 1 = NVIDIA GeForce ... (NVIDIA) | ..." lines."""
+    return [(i, n.strip()) for i, n in re.findall(r"ggml_vulkan: (\d+) = ([^|(]+)", text)]
+
+
 class Transcriber(threading.Thread):
     def __init__(self, cfg):
         super().__init__(daemon=True)
         self.cfg, self.jobs = cfg, queue.Queue()
         self.typed = 0          # phrases actually typed (fake "Thank you." etc. don't count)
         self.busy = False
-        self.tmp = tempfile.mkdtemp(prefix="voice-type-")
+        self.tmp = None
         wdir = cfg["WHISPER_DIR"]
         self.cli = os.path.join(wdir, "bin", "whisper-cli")
         self.env = dict(os.environ, LD_LIBRARY_PATH=os.path.join(wdir, "bin") + ":" + os.environ.get("LD_LIBRARY_PATH", ""))
         dev = cfg["WHISPER_DEVICE"]
         self.dev_args = ["-ng", "-t", str(os.cpu_count() or 4)] if dev == "cpu" else ["-dev", dev]
         self.server_bin = os.path.join(wdir, "bin", "whisper-server")
-        self.port = int(cfg["VOICE_SERVER_PORT"])
+        self.port = int(number(cfg, "VOICE_SERVER_PORT", 8178))
         self.base = f"http://127.0.0.1:{self.port}"
         self.use_server = cfg["VOICE_SERVER"] == "1" and os.access(self.server_bin, os.X_OK)
         self.server_ready = threading.Event()
+        self.launch = threading.Lock()                   # start of the server vs. the idle timer at the end
+        self.finished = False
+        self.said = set()                                # each error is shown once
+        self.prompting = cfg["VOICE_PROMPT"] == "1"
+        self.words = load_words(cfg["VOICE_WORDS_FILE"]) if self.prompting else ""
+        self.history = []                                # what was typed, newest last (for the hint and "scratch that")
+        self.commands = cfg["VOICE_COMMANDS"] == "1"
+        self.need_voice = cfg["VOICE_NEED_VOICE"] == "1"
+        self.newline = "enter" if cfg["VOICE_NEWLINE_KEY"].lower().replace("_", "-") == "enter" else "shift-enter"
+
+    def begin(self):
+        self.tmp = tempfile.mkdtemp(prefix="voice-type-", dir=os.environ.get("XDG_RUNTIME_DIR") or None)
+        self.start()
         if self.use_server:
             threading.Thread(target=self.start_server, daemon=True).start()
+        # A wrong GPU number does not fail: whisper.cpp quietly uses the CPU, 10x slower. Say so.
+        threading.Thread(target=lambda: (p := self.gpu_problem(self.gpu_list())) and self.error(p), daemon=True).start()
+
+    def error(self, msg):
+        if msg not in self.said:
+            self.said.add(msg)
+            say("ERROR", msg)
+
+    # ---- which GPUs does whisper.cpp see? (for a helpful message when the number is wrong) ------
+    def gpu_list(self):
+        """[(number, name)] as whisper.cpp lists them, or None if that can't be found out."""
+        if not os.access(self.server_bin, os.X_OK):
+            return None                                  # (whisper-cli only lists them while transcribing)
+        try:
+            p = subprocess.run([self.server_bin, "--help"], capture_output=True, text=True, env=self.env, timeout=15)
+        except Exception:                                # noqa: BLE001
+            return None
+        out = p.stdout + p.stderr
+        return gpu_names(out) if "ggml_vulkan" in out else None
+
+    def gpu_problem(self, gpus):
+        """A sentence if WHISPER_DEVICE can't work with these GPUs, else None."""
+        dev = self.cfg["WHISPER_DEVICE"]
+        if dev == "cpu" or gpus is None:
+            return None
+        if not gpus:
+            return f"whisper.cpp found no GPU it can use. Set WHISPER_DEVICE=cpu in {CONF} (and use a small model)"
+        if dev not in [i for i, _ in gpus]:
+            names = ", ".join(f"{i} = {n}" for i, n in gpus)
+            return (f"WHISPER_DEVICE={dev} is not a GPU of this computer ({names}), so Whisper runs on the "
+                    f"slow CPU. Set WHISPER_DEVICE to one of these numbers in {CONF}")
+        return None
+
+    def why_failed(self, detail=""):
+        """One line that tells the user what to change."""
+        problem = self.gpu_problem(gpu_names(detail) or self.gpu_list())
+        if problem:
+            return problem
+        if self.cfg["WHISPER_DEVICE"] != "cpu" and re.search(r"out of memory|OutOf|failed to allocate", detail, re.I):
+            return f"the GPU ran out of memory. Close a GPU-heavy app, or set WHISPER_DEVICE=cpu in {CONF}"
+        lines = [ln.strip() for ln in detail.splitlines() if ln.strip()]
+        return f"{lines[-1][:160] if lines else 'no details'}. Check WHISPER_DIR, WHISPER_MODEL and WHISPER_DEVICE in {CONF}"
 
     # ---- whisper-server: keeps the model loaded on the GPU --------------------------------
     def server_alive(self):
@@ -162,34 +437,71 @@ class Transcriber(threading.Thread):
         except Exception:                                # noqa: BLE001
             return False
 
+    def server_matches(self):
+        """Is the running server using the model and GPU of the settings? (False = restart it)"""
+        try:
+            pid = subprocess.run(["systemctl", "--user", "show", "-p", "MainPID", "--value", SERVER_UNIT],
+                                 capture_output=True, text=True, timeout=5).stdout.strip()
+            if not pid.isdigit() or pid == "0":
+                return True                              # not ours to judge (started by hand)
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                args = f.read().decode("utf-8", "replace").split("\0")
+        except Exception:                                # noqa: BLE001
+            return True
+        want = ["-m", self.cfg["WHISPER_MODEL"], *self.dev_args]
+        return any(args[i:i + len(want)] == want for i in range(len(args)))
+
+    def server_unit_gone(self):
+        state = subprocess.run(["systemctl", "--user", "is-active", SERVER_UNIT],
+                               capture_output=True, text=True).stdout.strip()
+        return state in ("failed", "inactive", "deactivating")
+
+    def server_log(self):
+        try:
+            return subprocess.run(["journalctl", "--user", "-u", SERVER_UNIT, "-n", "30", "-o", "cat", "--no-pager"],
+                                  capture_output=True, text=True, timeout=5).stdout
+        except Exception:                                # noqa: BLE001
+            return ""
+
+    def no_server(self, why):
+        self.use_server = False
+        self.server_ready.set()
+        debug(f"{why}; using whisper-cli")
+
     def start_server(self):
-        # a new dictation cancels the pending idle shutdown
-        subprocess.run(["systemctl", "--user", "stop", IDLE_UNIT + ".timer"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         t0 = time.time()
-        if not self.server_alive():
-            busy = subprocess.run(["ss", "-ltnH", f"sport = :{self.port}"], capture_output=True, text=True).stdout
-            if busy.strip():
-                debug(f"port {self.port} is used by another program; using whisper-cli")
-                self.use_server = False
-                self.server_ready.set()
-                return
-            subprocess.run(["systemctl", "--user", "reset-failed", SERVER_UNIT], stderr=subprocess.DEVNULL)
-            subprocess.run(
-                ["systemd-run", "--user", "--quiet", f"--unit={SERVER_UNIT}", "--collect",
-                 f"--setenv=LD_LIBRARY_PATH={os.path.dirname(self.server_bin)}",
-                 self.server_bin, "-m", self.cfg["WHISPER_MODEL"], *self.dev_args,
-                 "-l", self.cfg["VOICE_LANG"], "-mc", "0", "-sns", "--host", "127.0.0.1", "--port", str(self.port)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            for _ in range(600):                         # up to 60 s (first run ever compiles GPU shaders)
+        with self.launch:
+            if self.finished:
+                return                                   # stopped before we got here: leave everything alone
+            systemctl("stop", IDLE_UNIT + ".timer")      # a new dictation cancels the pending idle shutdown
+            alive = self.server_alive()
+            if alive and not self.server_matches():
+                debug("the settings changed: restarting whisper-server")
+                systemctl("stop", SERVER_UNIT + ".service")
+                alive = False
+            if not alive:
+                busy = subprocess.run(["ss", "-ltnH", f"sport = :{self.port}"], capture_output=True, text=True).stdout
+                if busy.strip():
+                    return self.no_server(f"port {self.port} is used by another program")
+                subprocess.run(["systemctl", "--user", "reset-failed", SERVER_UNIT], stderr=subprocess.DEVNULL)
+                subprocess.run(
+                    ["systemd-run", "--user", "--quiet", f"--unit={SERVER_UNIT}", "--collect",
+                     f"--setenv=LD_LIBRARY_PATH={os.path.dirname(self.server_bin)}",
+                     self.server_bin, "-m", self.cfg["WHISPER_MODEL"], *self.dev_args,
+                     "-l", self.cfg["VOICE_LANG"], "-mc", "0", "-sns", "--host", "127.0.0.1", "--port", str(self.port)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not alive:
+            for i in range(600):                         # up to 60 s (first run ever compiles GPU shaders)
                 if self.server_alive():
                     break
+                if i % 5 == 4 and self.server_unit_gone():   # it died: don't wait a minute for nothing
+                    self.error("whisper-server could not start: " + self.why_failed(self.server_log())
+                               + ". Using the slower whisper-cli for now")
+                    return self.no_server("whisper-server stopped while starting")
                 time.sleep(0.1)
             else:
-                debug("whisper-server did not start; using whisper-cli")
-                self.use_server = False
-                self.server_ready.set()
-                return
+                self.error("whisper-server did not answer after 60 s. Using the slower whisper-cli for now")
+                return self.no_server("whisper-server did not start")
             # warm-up: the first request is slower, so spend it on 1 s of silence
             try:
                 path = os.path.join(self.tmp, "warmup.wav")
@@ -200,40 +512,100 @@ class Transcriber(threading.Thread):
         debug(f"whisper-server ready after {time.time() - t0:.1f} s")
         self.server_ready.set()
 
-    def transcribe(self, path):
+    def transcribe(self, path, prompt=""):
+        """(text, Whisper's confidence in the first word or None). Raises WhisperError."""
         if self.use_server:
             self.server_ready.wait(130)
         if self.use_server:
+            fields = {"response_format": "verbose_json", "no_language_probabilities": "true",
+                      "temperature": "0.0", "language": self.cfg["VOICE_LANG"]}
+            if prompt:
+                fields.update(prompt=prompt, max_context="-1")    # the server runs with -mc 0, which ignores a prompt
             try:
-                return post_wav(self.base + "/inference", path,
-                                {"response_format": "text", "temperature": "0.0",
-                                 "language": self.cfg["VOICE_LANG"]})
+                return self.read_server(post_wav(self.base + "/inference", path, fields))
             except Exception as e:                       # noqa: BLE001
                 debug(f"server request failed ({e}); using whisper-cli")
-        return subprocess.run(
-            [self.cli, "-m", self.cfg["WHISPER_MODEL"], *self.dev_args, "-l", self.cfg["VOICE_LANG"],
-             "-nt", "-np", "-mc", "0", "-sns", path],
-            capture_output=True, text=True, env=self.env, timeout=120).stdout
+        cmd = [self.cli, "-m", self.cfg["WHISPER_MODEL"], *self.dev_args, "-l", self.cfg["VOICE_LANG"],
+               "-nt", "-np", "-sns", *(["--prompt", prompt] if prompt else ["-mc", "0"]), path]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, env=self.env, timeout=120)
+        except subprocess.TimeoutExpired:
+            raise WhisperError("whisper-cli took longer than 2 minutes. " + self.why_failed()) from None
+        except OSError as e:
+            raise WhisperError(f"whisper-cli could not run ({e})") from None
+        if p.returncode != 0:
+            raise WhisperError("whisper-cli failed: " + self.why_failed(p.stderr))
+        return p.stdout, None
+
+    @staticmethod
+    def read_server(body):
+        try:
+            j = json.loads(body)
+        except ValueError:
+            return body, None                            # an older server answers with plain text
+        if not isinstance(j, dict) or "error" in j:
+            raise WhisperError(f"whisper-server: {j.get('error') if isinstance(j, dict) else body[:80]}")
+        word_p = None
+        for seg in j.get("segments") or []:
+            for w in seg.get("words") or []:
+                if re.search(r"\w", w.get("word", "")):
+                    word_p = w.get("probability")
+                    break
+            if word_p is not None:
+                break
+        return j.get("text", ""), word_p
 
     def schedule_idle_stop(self):
-        if not self.use_server:
-            return
-        minutes = int(self.cfg["VOICE_SERVER_IDLE_MIN"])
-        if minutes <= 0:
-            return                                       # 0 = keep it running
-        subprocess.run(["systemctl", "--user", "stop", IDLE_UNIT + ".timer"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["systemctl", "--user", "reset-failed", IDLE_UNIT], stderr=subprocess.DEVNULL)
-        subprocess.run(["systemd-run", "--user", "--quiet", f"--unit={IDLE_UNIT}", "--collect",
-                        f"--on-active={minutes}m", "systemctl", "--user", "stop", SERVER_UNIT + ".service"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with self.launch:
+            self.finished = True
+            if not self.use_server:
+                return
+            minutes = int(number(self.cfg, "VOICE_SERVER_IDLE_MIN", 10))
+            if minutes <= 0:
+                return                                   # 0 = keep it running
+            systemctl("stop", IDLE_UNIT + ".timer")
+            subprocess.run(["systemctl", "--user", "reset-failed", IDLE_UNIT], stderr=subprocess.DEVNULL)
+            subprocess.run(["systemd-run", "--user", "--quiet", f"--unit={IDLE_UNIT}", "--collect",
+                            f"--on-active={minutes}m", "systemctl", "--user", "stop", SERVER_UNIT + ".service"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def check(self):
         if not os.access(self.cli, os.X_OK):
-            return f"whisper-cli not found at {self.cli} (set WHISPER_DIR in ~/.config/voice-type.conf)"
+            return f"whisper-cli not found at {self.cli} (set WHISPER_DIR in {CONF})"
         if not os.path.exists(self.cfg["WHISPER_MODEL"]):
             return f"no Whisper model found in {self.cfg['WHISPER_DIR']}/models (set WHISPER_MODEL)"
         return None
+
+    def hear(self, path, pcm):
+        """Transcribe one phrase and decide: ('text', str) | ('line' | 'paragraph' | 'undo' | 'submit', None) | None."""
+        if self.need_voice and voice_evidence(pcm, ANY_VOICE_MS)[0] < ANY_VOICE_MS:
+            debug("no voice in this sound (hiss, fan, clicks...) -> dropped")
+            return None
+        previous = self.history[-1] if self.history else ""
+        prompt = build_prompt(self.words, previous) if self.prompting else ""
+        out, word_p = self.transcribe(path, prompt)
+        text = clean_text(out)
+        if prompt and text and echoes_prompt(text, prompt):
+            # it may only be repeating the hint: ask again without one and believe that answer
+            debug(f"{text!r} is part of the hint: asking again without it")
+            out, word_p = self.transcribe(path, "")
+            text = clean_text(out)
+        if not text:
+            return None
+        keep, why = keep_phrase(text, pcm, word_p)
+        debug(f"{text!r}: {why} -> {'typed' if keep else 'dropped'}")
+        if not keep:
+            return None
+        cmd = command_for(text) if self.commands else None
+        if cmd == "submit":
+            # Enter can send a message or run a command: only for a clearly spoken word, else do nothing
+            total, longest = voice_evidence(pcm)
+            clear = total >= STRICT_VOICE_MS and longest >= STRICT_RUN_MS and (word_p is None or word_p >= STRICT_WORD_P)
+            debug(f"'enter': voice {total} ms (longest {longest} ms), word confidence {word_p} "
+                  f"-> {'Enter key' if clear else 'not clear enough, nothing done'}")
+            if not clear:
+                return None
+        return (cmd, None) if cmd else ("text", text)
 
     def run(self):
         n = 0
@@ -245,35 +617,128 @@ class Transcriber(threading.Thread):
             self.busy = True
             n += 1
             path = os.path.join(self.tmp, f"p{n}.wav")
-            write_wav(path, pcm)
-            say("STATUS", "transcribing")
-            t0 = time.time()
             try:
-                out = self.transcribe(path)
-                debug(f"transcribed in {time.time() - t0:.2f} s ({'server' if self.use_server else 'cli'})")
+                write_wav(path, pcm)
+                say("STATUS", "transcribing")
+                t0 = time.time()
+                result = self.hear(path, pcm)
+                debug(f"{seconds:.1f}s phrase done in {time.time() - t0:.2f} s ({'server' if self.use_server else 'cli'})")
+                if result:
+                    kind, text = result
+                    if kind == "text":
+                        say("TEXT", text)
+                        self.history.append(text)
+                    elif kind == "submit":
+                        say("SUBMIT")
+                        self.history.clear()             # sent: nothing left to scratch or to continue from
+                    elif kind == "undo":
+                        say("UNDO")
+                        if self.history:
+                            self.history.pop()
+                    else:
+                        say("KEY", f"{self.newline} {2 if kind == 'paragraph' else 1}")
+                        self.history.append("")          # "scratch that" then takes back the new line
+                    self.typed += 1
+            except WhisperError as e:
+                self.error(str(e))
             except Exception as e:                       # noqa: BLE001
-                say("ERROR", f"whisper failed: {e}")
-                continue
+                self.error(f"voice typing problem: {e}")
             finally:
-                os.remove(path)
-            text = " ".join(out.split()).strip()
-            text = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", text).strip()     # [BLANK_AUDIO], (music) ...
-            if os.environ.get("VOICE_DEBUG"):
-                print(f"DEBUG {seconds:.1f}s -> {text!r}", file=sys.stderr, flush=True)
-            if text and not is_hallucination(text):
-                say("TEXT", text)
-                self.typed += 1
-            self.busy = False
-            if self.jobs.empty():
+                self.busy = False                        # also after an error, or the auto-stop would never fire
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            if self.jobs.empty() and not STOPPING.is_set():
                 say("STATUS", "listening")
 
     def finish(self):
-        self.jobs.put(None)
-        self.join()
+        if self.is_alive():
+            self.jobs.put(None)
+            self.join()
         self.schedule_idle_stop()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        if self.tmp:
+            shutil.rmtree(self.tmp, ignore_errors=True)
 
 
+class Segmenter:
+    """Cuts the stream of 30 ms frames into phrases at the pauses. feed() returns events:
+    ('ready',) once the mic is open and any switch-on pop is over, ('phrase', pcm, seconds) per phrase."""
+
+    def __init__(self, pause_ms=700, min_speech_ms=300, min_peak_db=-30.0):
+        self.pause_frames = max(5, int(pause_ms) // 30)
+        self.min_speech = int(min_speech_ms) // 30
+        self.min_peak = float(min_peak_db)               # loudest 30 ms of a real phrase must reach this
+        self.preroll, self.max_frames = 10, int(25 * 1000 / 30)   # 300 ms kept before speech; 25 s max phrase
+        self.floor = None                                # running noise floor (dB)
+        self.history = collections.deque(maxlen=self.preroll)
+        self.phrase, self.levels, self.speech_frames, self.silent_run = [], [], 0, 0
+        # Switch-on pop: many jacks give a loud thump when the mic opens. If the stream starts loud,
+        # ignore audio until it has been quiet for 300 ms (at most 3 s), so the pop is never transcribed.
+        self.warmup, self.frame_no, self.quiet_run, self.levels_start = None, 0, 0, []
+        self.ready = False
+
+    def _ready(self):
+        self.ready = True
+        return ("ready",)
+
+    def feed(self, frame):
+        events = []
+        level = db(array.array("h", frame))
+        self.frame_no += 1
+        if self.warmup is None:
+            if self.frame_no < 5:                        # look at the first 150 ms
+                self.levels_start.append(level)
+                return events
+            self.warmup = max(self.levels_start) > -35
+            if self.warmup:
+                debug("switch-on pop detected, waiting for it to fade")
+            else:
+                events.append(self._ready())             # no pop: ready straight away
+        if self.warmup:
+            self.quiet_run = self.quiet_run + 1 if level < -50 else 0
+            if self.quiet_run >= 10 or self.frame_no >= 100:
+                self.warmup = False
+                self.floor = None
+                self.history.clear()
+                events.append(self._ready())
+            return events
+        floor = self.floor
+        self.floor = floor = level if floor is None else (floor + (level - floor) * (0.3 if level < floor else 0.002))
+        loud = level > max(floor + 15, -50.0)
+        if self.phrase:
+            self.phrase.append(frame)
+            self.levels.append(level)
+            if loud:
+                self.speech_frames += 1
+                self.silent_run = 0
+            else:
+                self.silent_run += 1
+            if self.silent_run >= self.pause_frames or len(self.phrase) >= self.max_frames:
+                events += self.flush()
+        elif loud:
+            self.phrase = list(self.history) + [frame]
+            self.speech_frames, self.silent_run, self.levels = 1, 0, [level]
+        self.history.append(frame)
+        return events
+
+    def flush(self):
+        """End the current phrase now. Returns [('phrase', pcm, seconds)] if it is worth transcribing."""
+        events = []
+        if self.phrase:
+            loudest = max(self.levels) if self.levels else -100
+            # "voiced" = frames well above the noise floor; speech has many, a click or breath has few
+            keep = self.speech_frames >= self.min_speech and loudest >= self.min_peak
+            debug(f"phrase {len(self.phrase) * 0.03:.1f}s voiced={self.speech_frames * 0.03:.2f}s "
+                  f"peak={loudest:.0f}dB floor={self.floor if self.floor is not None else -100:.0f}dB "
+                  f"-> {'whisper' if keep else 'ignored'}")
+            if keep:
+                events.append(("phrase", b"".join(self.phrase), len(self.phrase) * 0.03))
+        self.phrase, self.speech_frames, self.silent_run, self.levels = [], 0, 0, []
+        return events
+
+
+# ---- the enhanced mic ----------------------------------------------------------------------
 def other_apps_using(source):
     """Apps (meeting, browser, recorder...) still recording from this source, after our own recorder stopped."""
     try:
@@ -297,27 +762,98 @@ def source_exists(name):
         return False
 
 
-def aux_jack_plugged():
-    """False only when PipeWire says the enhanced mic's jack (e.g. Mic2) has nothing plugged in."""
-    try:
-        conf = open(os.path.expanduser("~/.config/pipewire/aux-mic-enhanced.conf")).read()
-        m = re.search(r'target\.object\s*=\s*"[^"]*__([^_"]+)__source"', conf)
-        if not m:
-            return True
-        import json
-        dump = json.loads(subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=5).stdout or "[]")
-    except Exception:                                    # noqa: BLE001
-        return True
-    for o in dump:
-        if o.get("type") != "PipeWire:Interface:Device":
-            continue
-        for r in ((o.get("info") or {}).get("params") or {}).get("EnumRoute", []) or []:
-            if r.get("direction") == "Input" and re.sub(r"^\[\w+\]\s*", "", r.get("name") or "") == m.group(1):
-                return r.get("available") != "no"
+def enhance_is_on():
+    return systemctl("is-active", "--quiet", ENHANCE_UNIT).returncode == 0
+
+
+def toggle(want):
+    """Run aux-mic-toggle quietly. AUX_MIC_FROM_VOICE_TYPE: it is us, not a click by the user."""
+    cmd = shutil.which("aux-mic-toggle") or os.path.expanduser("~/.local/bin/aux-mic-toggle")
+    if not os.access(cmd, os.X_OK):
+        return False
+    subprocess.run([cmd, want], env=dict(os.environ, AUX_MIC_QUIET="1", AUX_MIC_FROM_VOICE_TYPE="1"),
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return True
 
 
+def cancel_linger():
+    """A new dictation cancels the pending switch-off. True if there was one (the mic is on because of us)."""
+    if systemctl("is-active", "--quiet", LINGER_UNIT).returncode != 0:
+        return False
+    systemctl("stop", LINGER_UNIT + ".service")
+    return True
+
+
+def switch_off_unless_used():
+    users = other_apps_using(ENHANCED)
+    if users:
+        # e.g. you joined a meeting while dictating: keep the enhanced mic on for it
+        debug(f"enhanced mic still used by {', '.join(users)}: leaving it on")
+    else:
+        toggle("off")
+
+
+def release_mic(cfg, mic_was_used):
+    """After a dictation that switched the enhanced mic on: keep it open for a moment, then off."""
+    seconds = int(number(cfg, "VOICE_MIC_LINGER_S", 45))
+    if mic_was_used and seconds > 0 and enhance_is_on():
+        subprocess.run(["systemctl", "--user", "reset-failed", LINGER_UNIT], stderr=subprocess.DEVNULL)
+        r = subprocess.run(["systemd-run", "--user", "--quiet", f"--unit={LINGER_UNIT}", "--collect",
+                            sys.executable, os.path.abspath(sys.argv[0]), "--linger", str(seconds)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode == 0:
+            debug(f"mic stays open for {seconds} s")
+            return
+    switch_off_unless_used()
+
+
+def linger(seconds):
+    """Keep the enhanced mic open (so it does not pop when it is opened again), then switch it off.
+    The sound goes nowhere: it is not saved and not transcribed. Stopped early (SIGTERM) by a new
+    dictation or by a click on the icon; then the mic is left exactly as it is."""
+    hold = subprocess.Popen(["pw-record", "--target", ENHANCED, "--rate", str(RATE), "--channels", "1",
+                             "--format", "s16", "-"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    end = time.monotonic() + seconds
+    gone = False
+    while not STOPPING.is_set() and time.monotonic() < end:
+        STOPPING.wait(min(1.0, max(0.0, end - time.monotonic())))
+        if not STOPPING.is_set() and not enhance_is_on():
+            gone = True                                  # switched off some other way: nothing left to do
+            break
+    hold.terminate()
+    try:
+        hold.wait(5)
+    except subprocess.TimeoutExpired:
+        hold.kill()
+    if STOPPING.is_set() or gone:
+        return 0
+    time.sleep(0.2)                                      # let our own recorder disappear from the list
+    switch_off_unless_used()
+    return 0
+
+
+def recorder_command(source):
+    path = os.environ.get("VOICE_INPUT_FILE")
+    if not path:
+        cmd = ["pw-record", "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"]
+        if source:
+            cmd[1:1] = ["--target", source]
+        return cmd
+    realtime = bool(os.environ.get("VOICE_INPUT_REALTIME"))    # testing: read a recording instead of the mic
+    try:
+        with wave.open(path) as w:
+            plain = (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (RATE, 1, 2)
+    except Exception:                                    # noqa: BLE001
+        plain = False
+    if plain and not realtime:                           # no ffmpeg needed for a 16 kHz mono WAV
+        return [sys.executable, "-c", "import sys, wave\nw = wave.open(sys.argv[1])\n"
+                "sys.stdout.buffer.write(w.readframes(w.getnframes()))", path]
+    return ["ffmpeg", "-loglevel", "error", *(["-re"] if realtime else []), "-i", path,
+            "-ar", str(RATE), "-ac", "1", "-f", "s16le", "-"]
+
+
 def main():
+    say("STATUS", "starting")                            # the stop signal is understood from here on
     cfg = load_settings()
     tr = Transcriber(cfg)
     problem = tr.check()
@@ -327,146 +863,78 @@ def main():
 
     t_start = time.time()
     say("STATUS", "transcribing")                        # orange icon = getting ready, don't speak yet
+    tr.begin()
 
-    # make sure the enhanced mic is running; switch it back off afterwards if we started it
-    started_enhance = False
-    source = cfg["VOICE_SOURCE"]
-    if source == "aux_mic_enhanced" and not os.environ.get("VOICE_INPUT_FILE") and not aux_jack_plugged():
-        debug("aux jack is empty: using the default mic")
-        source = None                                    # nothing in the jack: built-in / default mic
-    if source == "aux_mic_enhanced":
-        if subprocess.run(["systemctl", "--user", "is-active", "--quiet", "aux-mic-enhanced"]).returncode != 0:
-            toggle = shutil.which("aux-mic-toggle") or os.path.expanduser("~/.local/bin/aux-mic-toggle")
-            if os.access(toggle, os.X_OK):
-                subprocess.run([toggle, "on"], env=dict(os.environ, AUX_MIC_QUIET="1"),
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                started_enhance = True
-        for _ in range(30):
-            if source_exists(source):
-                break
-            time.sleep(0.1)
-        else:
-            source = None                                # use the default mic
-
-    rec_cmd = ["pw-record", "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"]
-    if source:
-        rec_cmd[1:1] = ["--target", source]
-    if os.environ.get("VOICE_INPUT_FILE"):              # testing: read a recording instead of the mic
-        rec_cmd = ["ffmpeg", "-loglevel", "error", *(["-re"] if os.environ.get("VOICE_INPUT_REALTIME") else []),
-                   "-i", os.environ["VOICE_INPUT_FILE"],
-                   "-ar", str(RATE), "-ac", "1", "-f", "s16le", "-"]
-    rec = subprocess.Popen(rec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-
-    stopping = threading.Event()
-    def on_signal(*_):
-        stopping.set()
-        rec.terminate()
-    signal.signal(signal.SIGTERM, on_signal)
-    signal.signal(signal.SIGINT, on_signal)
-
-    tr.start()
-
-    def ready():
-        """The mic is open and the pop is over: red icon = you can speak now."""
-        say("STATUS", "listening")
-        debug(f"ready to listen after {time.time() - t_start:.1f} s")
-
-    pause_frames = max(5, int(cfg["VOICE_PAUSE_MS"]) // 30)
-    preroll, max_frames = 10, int(25 * 1000 / 30)        # 300 ms kept before speech; 25 s max phrase
-    floor = None                                         # running noise floor (dB)
-    history, phrase, speech_frames, silent_run = [], [], 0, 0
-    levels = []                                          # frame levels of the current phrase
-    min_speech = int(cfg.get("VOICE_MIN_SPEECH_MS", "300")) // 30
-    min_peak = float(cfg.get("VOICE_MIN_PEAK_DB", "-30"))   # loudest 30 ms of a real phrase must reach this
-    buf = b""
-    first = True
-    # Switch-on pop: many jacks give a loud thump when the mic opens. If the stream starts loud,
-    # ignore audio until it has been quiet for 300 ms (at most 3 s), so the pop is never transcribed.
-    warmup, frame_no, quiet_run, levels_start = None, 0, 0, []
-    # Auto-stop: no real speech for VOICE_IDLE_STOP_S seconds (default 60, 0 = never) ends dictation.
-    idle_limit = int(float(cfg.get("VOICE_IDLE_STOP_S", "60")) * 1000 / 30)
-    last_voice = 0                                       # frame number when text was last typed
-    seen_typed = 0
+    # Everything from here on is undone at the end, however early the stop comes.
+    owns_mic = False            # the enhanced mic is on because of voice typing
+    mic_was_used = False        # ... and it got as far as listening
     timed_out = False
+    rec = None
+    idle_limit = int(number(cfg, "VOICE_IDLE_STOP_S", 60) * 1000 / 30)
+    try:
+        # make sure the enhanced mic is running; switch it back off afterwards if we started it
+        source = cfg["VOICE_SOURCE"]
+        # (with nothing in the aux jack, aux-mic-jack makes the enhanced mic use the built-in mic)
+        if source == ENHANCED:
+            owns_mic = cancel_linger()
+            if not enhance_is_on() and not STOPPING.is_set():
+                owns_mic = toggle("on") or owns_mic
+            for _ in range(30):
+                if STOPPING.is_set() or source_exists(source):
+                    break
+                time.sleep(0.1)
+            else:
+                source = None                            # use the default mic
 
-    def flush_phrase():
-        nonlocal phrase, speech_frames, silent_run, levels
-        if phrase:
-            loudest = max(levels) if levels else -100
-            # "voiced" = frames well above the noise floor; speech has many, a click or breath has few
-            keep = speech_frames >= min_speech and loudest >= min_peak
-            if os.environ.get("VOICE_DEBUG"):
-                print(f"DEBUG phrase {len(phrase) * 0.03:.1f}s voiced={speech_frames * 0.03:.2f}s "
-                      f"peak={loudest:.0f}dB floor={floor:.0f}dB -> {'whisper' if keep else 'ignored'}",
-                      file=sys.stderr, flush=True)
-            if keep:
-                tr.jobs.put((b"".join(phrase), len(phrase) * 0.03))
-        phrase, speech_frames, silent_run, levels = [], 0, 0, []
+        if not STOPPING.is_set():
+            rec = subprocess.Popen(recorder_command(source), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            ON_STOP.append(rec.terminate)
+            if STOPPING.is_set():                        # the stop came in just before we were listening for it
+                rec.terminate()
 
-    while True:
-        chunk = rec.stdout.read(BYTES_PER_FRAME)
-        if not chunk:
-            break
-        if first and chunk[:4] == b"RIFF":               # skip a WAV header if pw-record wrote one
-            chunk = chunk[44:]
-        first = False
-        buf += chunk
-        while len(buf) >= BYTES_PER_FRAME:
-            frame, buf = buf[:BYTES_PER_FRAME], buf[BYTES_PER_FRAME:]
-            samples = array.array("h", frame)
-            level = db(samples)
-            frame_no += 1
-            if warmup is None and frame_no == 5:         # look at the first 150 ms
-                warmup = max(levels_start) > -35
-                if os.environ.get("VOICE_DEBUG") and warmup:
-                    print("DEBUG switch-on pop detected, waiting for it to fade", file=sys.stderr, flush=True)
-            if warmup is None:
-                levels_start.append(level)
-                continue
-            if not warmup and frame_no == 5:             # no pop: ready straight away
-                ready()
-            if warmup:
-                quiet_run = quiet_run + 1 if level < -50 else 0
-                if quiet_run >= 10 or frame_no >= 100:
-                    warmup = False
-                    floor = None
-                    history = []
-                    ready()
-                continue
-            floor = level if floor is None else (floor + (level - floor) * (0.3 if level < floor else 0.002))
-            threshold = max(floor + 15, -50.0)
-            loud = level > threshold
-            if phrase:
-                phrase.append(frame)
-                levels.append(level)
-                if loud:
-                    speech_frames += 1; silent_run = 0
-                else:
-                    silent_run += 1
-                if silent_run >= pause_frames or len(phrase) >= max_frames:
-                    flush_phrase()
-            elif loud:
-                phrase = history[-preroll:] + [frame]
-                speech_frames, silent_run, levels = 1, 0, [level]
-            history = (history + [frame])[-preroll:]
-            if tr.typed != seen_typed or tr.busy or not tr.jobs.empty():
-                seen_typed = tr.typed                    # words were typed (or are on the way): reset
-                last_voice = frame_no
-            if idle_limit and not phrase and not timed_out and frame_no - last_voice >= idle_limit:
-                timed_out = True
-                debug(f"no speech for {idle_limit * 0.03:.0f} s: stopping")
-                rec.terminate()                          # ends the read loop like Page Up does
-
-    rec.wait()
-    flush_phrase()                                       # the phrase you were saying when you stopped
-    tr.finish()
-    users = other_apps_using("aux_mic_enhanced") if started_enhance else []
-    if users:
-        # e.g. you joined a meeting while dictating: keep the enhanced mic on for it
-        debug(f"enhanced mic still used by {', '.join(users)}: leaving it on")
-    elif started_enhance:
-        subprocess.run([shutil.which("aux-mic-toggle") or os.path.expanduser("~/.local/bin/aux-mic-toggle"), "off"],
-                       env=dict(os.environ, AUX_MIC_QUIET="1"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        seg = Segmenter(number(cfg, "VOICE_PAUSE_MS", 700), number(cfg, "VOICE_MIN_SPEECH_MS", 300),
+                        number(cfg, "VOICE_MIN_PEAK_DB", -30))
+        # Auto-stop: no real speech for VOICE_IDLE_STOP_S seconds (default 60, 0 = never) ends dictation.
+        last_voice, seen_typed = 0, 0                    # frame number when text was last typed
+        buf, first = b"", True
+        while rec:
+            chunk = rec.stdout.read(BYTES_PER_FRAME)
+            if not chunk:
+                break
+            if first and chunk[:4] == b"RIFF":           # skip a WAV header if pw-record wrote one
+                chunk = chunk[44:]
+            first = False
+            buf += chunk
+            while len(buf) >= BYTES_PER_FRAME:
+                frame, buf = buf[:BYTES_PER_FRAME], buf[BYTES_PER_FRAME:]
+                for event in seg.feed(frame):
+                    if event[0] == "ready":
+                        # The mic is open and the pop is over: red icon = you can speak now.
+                        mic_was_used = True
+                        if not STOPPING.is_set():
+                            say("STATUS", "listening")
+                        debug(f"ready to listen after {time.time() - t_start:.1f} s")
+                    else:
+                        tr.jobs.put(event[1:])
+                if tr.typed != seen_typed or tr.busy or not tr.jobs.empty():
+                    seen_typed = tr.typed                # words were typed (or are on the way): reset
+                    last_voice = seg.frame_no
+                if idle_limit and seg.ready and not seg.phrase and not timed_out \
+                        and seg.frame_no - last_voice >= idle_limit:
+                    timed_out = True
+                    debug(f"no speech for {idle_limit * 0.03:.0f} s: stopping")
+                    rec.terminate()                      # ends the read loop like Page Up does
+        if rec:
+            rec.wait()
+            for event in seg.flush():                    # the phrase you were saying when you stopped
+                tr.jobs.put(event[1:])
+    finally:
+        if rec and rec.poll() is None:
+            rec.kill()
+            rec.wait()
+        tr.finish()
+        if owns_mic:
+            release_mic(cfg, mic_was_used)
     if timed_out:
         secs = idle_limit * 0.03
         say("STATUS", "timeout")
@@ -480,4 +948,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--linger"]:
+        sys.exit(linger(float(sys.argv[2]) if len(sys.argv) > 2 else 45))
     sys.exit(main())

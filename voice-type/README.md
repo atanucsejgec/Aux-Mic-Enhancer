@@ -18,6 +18,10 @@ If `WHISPER_DIR/bin/whisper-server` exists, the model is loaded **once** and kep
 | each phrase | 1.5–1.6 s | **0.27–0.33 s** |
 | first Page Up after idle | none | about 3 s to load, absorbed while you're still talking |
 
+If the server can't start (GPU memory full, a library missing), you get one message saying why, and whisper-cli
+takes over at once. A wrong `WHISPER_DEVICE` number is not an error for whisper.cpp: it quietly uses the CPU,
+about 10 times slower. Voice typing notices and tells you which numbers this computer has.
+
 The server runs as the systemd user unit `voice-type-server` (localhost only, port 8178). It stops
 `VOICE_SERVER_IDLE_MIN` minutes (default 10) after your last dictation to free ~860 MB of GPU memory and ~290 MB
 of RAM. The next Page Up starts it again. If it can't start, whisper-cli is used automatically.
@@ -37,6 +41,52 @@ The auto-stop is **only for voice typing**. Meetings are never timed out:
 After pressing Page Up, wait for the icon background to flash **red** once (2 seconds), then speak. While it is orange the mic is still
 opening and words would be lost.
 
+**Ready at once the second time:** opening the mic takes about 3 s, mostly waiting for the jack's switch-on pop
+to fade. So after you stop, the mic stays open for `VOICE_MIC_LINGER_S` seconds (default 45) and a new Page Up in
+that time is ready immediately. Meanwhile nothing is recorded, saved or transcribed: the sound is thrown away. Then
+the mic is switched off, unless a meeting app has started to use it. A click on the top-bar icon (or
+`aux-mic-toggle`) always wins and cancels the pending switch-off. During those seconds the top-bar icon shows the
+mic as on, and GNOME shows its microphone indicator. Set `VOICE_MIC_LINGER_S=0` to close the mic straight away.
+This only happens when voice typing switched the mic on itself.
+
+Pressing Page Up twice by accident, or holding it down, is harmless: it stops cleanly and the mic is closed.
+
+## Spoken commands
+
+Say one of these **on its own**, with a short pause before and after. Inside a sentence they are typed as normal
+words ("press the enter key" types exactly that).
+
+| Say | What happens |
+|---|---|
+| "new line" | a new line. Sent as Shift+Enter, so chat apps (WhatsApp, Slack, Teams, most AI chats) start a new line instead of sending the message |
+| "new paragraph" | two new lines |
+| "scratch that" | deletes the last phrase voice typing typed (say it again for the one before). It never deletes anything if you clicked into another window since |
+| "enter" | presses the real Enter key once: sends the chat message, submits the form, runs the command in a terminal |
+
+- "enter" is deliberately strict, because it can send something: the word must be clearly spoken (not a click or
+  a breath that Whisper guessed as "enter"), "enter, enter" does nothing special, and the window that had the focus
+  when you said it must still have the focus. After "enter", "scratch that" deletes nothing.
+- Where "new line" **does** still send or run: terminals (Shift+Enter is the same as Enter there) and the few apps
+  that send on Shift+Enter. In a search box or a one-line form field Shift+Enter may submit or do nothing.
+- Prefer plain Enter for "new line"? `VOICE_NEWLINE_KEY=enter`. No commands at all: `VOICE_COMMANDS=0`.
+- Known mishearing: in tests with synthetic voices, "enter" in a Scottish accent came out as "Intel." (typed as
+  text, no key press) and "scratch that" from the synthesiser as "Scratch hot". Only the exact phrases trigger.
+
+## Your own words
+
+Whisper guesses the spelling of names and technical terms. Put yours in `~/.config/voice-type-words.txt`, one per
+line (`#` starts a comment), and they are given to Whisper as a hint before every phrase, together with the phrase
+you said just before (which helps with punctuation and capital letters):
+
+```
+Kubernetes
+PipeWire
+Quorvex
+```
+
+Keep the list short: about 400 characters are used. If Whisper only repeats the hint (it can do that on noise), the
+phrase is transcribed again without the hint. `VOICE_PROMPT=0` switches hints off.
+
 Top-bar icon while dictating: **orange** = wait (getting ready, or finishing after you stop), a short **red** flash = speak now. After the flash it looks normal while it keeps listening. Clicking the icon also
 stops dictation.
 
@@ -44,9 +94,11 @@ stops dictation.
 
 | File | What |
 |---|---|
-| `voice-type` | the engine (Python 3, no extra packages). It cuts the audio at pauses, runs `whisper-cli` and prints `TEXT ...` lines |
+| `voice-type` | the engine (Python 3, no extra packages). It cuts the audio at pauses, runs Whisper and prints `TEXT ...`, `KEY ...`, `UNDO`, `SUBMIT` and `ERROR ...` lines |
 | `voice-type.conf.example` | settings, installed to `~/.config/voice-type.conf` |
-| `../gnome-extension/.../extension.js` | catches Page Up, runs the engine, types the text |
+| `voice-type-words.example.txt` | your own words, installed to `~/.config/voice-type-words.txt` |
+| `../gnome-extension/.../extension.js` | catches Page Up, runs the engine, types the text and presses the keys |
+| `../tests/test_voice_type.py` | tests of the engine with stand-in programs (no GPU or mic needed) |
 
 Try the engine alone in a terminal: `voice-type` (speak, then press Ctrl+C). Test with a file:
 `VOICE_INPUT_FILE=recording.wav voice-type`.
@@ -56,20 +108,30 @@ Try the engine alone in a terminal: `voice-type` (speak, then press Ctrl+C). Tes
 | Key | Default | |
 |---|---|---|
 | `WHISPER_DIR` | found by `install.sh` | folder with `bin/whisper-cli` and `models/ggml-*.bin` |
-| `WHISPER_DEVICE` | `1` | GPU number for whisper.cpp (Vulkan); `cpu` = no GPU |
+| `WHISPER_DEVICE` | `0` (the installer picks the separate graphics card) | GPU number for whisper.cpp (Vulkan), listed by `./install.sh --check`; `cpu` = no GPU |
 | `VOICE_LANG` | `en` | `hi`, `bn`, ... or `auto` |
 | `VOICE_PAUSE_MS` | `700` | pause length that ends a phrase; raise it if sentences get cut |
 | `VOICE_MIN_PEAK_DB` | `-30` | a phrase must reach this loudness, else it's noise. Lower it (e.g. `-38`) if quiet speech is ignored |
 | `VOICE_MIN_SPEECH_MS` | `300` | minimum voiced sound in a phrase |
 | `VOICE_IDLE_STOP_S` | `60` | stop by itself after this many seconds with **no words typed**; `0` = never |
+| `VOICE_MIC_LINGER_S` | `45` | keep the mic open this long after dictation; `0` = close at once |
+| `VOICE_WORDS_FILE` | `~/.config/voice-type-words.txt` | your own words, one per line |
+| `VOICE_PROMPT` | `1` | give Whisper your words and the previous phrase as a hint |
+| `VOICE_COMMANDS` | `1` | spoken commands ("new line", "new paragraph", "scratch that", "enter") |
+| `VOICE_NEWLINE_KEY` | `shift-enter` | key for "new line": `shift-enter` or `enter` |
+| `VOICE_NEED_VOICE` | `1` | sound without a voice in it never reaches Whisper; `0` if you dictate in a whisper |
 
 Debug: `VOICE_DEBUG=1 voice-type` prints why each phrase was sent to Whisper or ignored.
 
-Changes apply the next time you press Page Up.
+Changes apply the next time you press Page Up (a changed model or GPU number restarts the server then).
 
 ## Whisper on another machine
 
-Build whisper.cpp (Vulkan works on NVIDIA, AMD and Intel GPUs) and download a model:
+The short way: `tools/setup-whisper.sh` (in this repo's `tools` folder). It lists what it will download (the
+whisper.cpp source and a model of about 550 MB), asks, builds it into `~/whisper` and tells you the next command.
+`./install.sh --check` then shows whether everything is in place, including the GPU numbers.
+
+By hand: build whisper.cpp (Vulkan works on NVIDIA, AMD and Intel GPUs) and download a model:
 
 ```bash
 git clone https://github.com/ggml-org/whisper.cpp && cd whisper.cpp
@@ -89,9 +151,18 @@ On clips with no real speech, Whisper invents text: "Thank you.", "you", "The En
    loud, it is skipped until it has been quiet for 300 ms.
 2. **Noise gate:** a phrase is only sent to Whisper if it gets loud enough (`VOICE_MIN_PEAK_DB`) and has enough
    voiced sound. Breaths, clicks and keyboard noise don't pass.
-3. **Filter:** a phrase that is *only* a typical made-up phrase ("thank you", "you", "bye", "the end", ...) is
-   dropped, and so is the same phrase repeated. Side effect: saying just "thank you" on its own isn't typed. Say
-   it as part of a longer sentence.
+3. **Is there a voice in it?** A voice has a pitch and overtones; hiss, a fan, breath, clicks and keyboard noise
+   have no pitch, and hum or a thump has no overtones. Sound without a voice is never sent to Whisper
+   (`VOICE_NEED_VOICE=0` switches this off, for example if you dictate in a whisper).
+4. **Filter:** phrases nobody dictates on their own ("thanks for watching", "you", "the end", "please
+   subscribe", ...) are always dropped, also when repeated.
+5. **Short answers are typed when really spoken:** "yes", "no", "okay", "thanks", "bye" need at least 120 ms of
+   voice in the clip (and, in fast mode, Whisper must be fairly sure of the word). A bare **"thank you"** is
+   Whisper's favourite invention, so it is the strictest: 200 ms of voice and higher confidence. If your own
+   "thank you" is ever ignored, say it a little slower, or inside a sentence.
+
+Text that was dropped never resets the 1-minute auto-stop. Measurements are in
+[../docs/TEST-RESULTS.md](../docs/TEST-RESULTS.md).
 
 ## Limits / ideas
 

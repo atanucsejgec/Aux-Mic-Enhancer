@@ -1,0 +1,7 @@
+# Your own words for Page Up voice typing: names, products, technical terms.
+# One per line, spelled the way you want them typed. Lines starting with # are ignored.
+# Keep it short (about 40 words are used): Whisper reads this list before every phrase.
+# Changes apply the next time you press Page Up.
+#
+# PipeWire
+# Kubernetes

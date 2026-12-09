@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Keep "Aux Mic (Enhanced)" listening to the right microphone.
+
+Cable plugged in -> the aux mic. Cable unplugged -> the built-in mic. Follows changes live.
+Runs with the enhanced mic (systemd user unit aux-mic-jack.service), so not at all when that is off.
+
+  aux-mic-jack                   follow the jack
+  aux-mic-jack --once            check once and exit
+  aux-mic-jack --pretend no      as --once, acting as if the jack were empty (yes = plugged). For testing
+  --node <node.name>             move this recording stream instead of the enhanced mic's. For testing
+"""
+import argparse, json, os, re, select, subprocess, sys, time
+
+CONF = os.path.expanduser("~/.config/pipewire/aux-mic-enhanced.conf")
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def dump():
+    out = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=10).stdout
+    return [(o, o.get("info") or {}) for o in json.loads(out or "[]")]
+
+
+def is_plugged(objs, port):
+    """False only if PipeWire clearly says that the jack is empty."""
+    for o, info in objs:
+        for r in (info.get("params") or {}).get("EnumRoute") or []:
+            if r.get("direction") == "Input" and re.sub(r"^\[\w+\]\s*", "", r.get("name") or "") == port:
+                return r.get("available") != "no"
+    return True
+
+
+def apply(aux, port, node_name, last, pretend=None):
+    """Point the stream at the right mic. Returns the (stream, mic) pair now in use, None if not ready."""
+    objs = dump()
+    nodes = [(o["id"], info.get("props") or {}) for o, info in objs if o.get("type") == "PipeWire:Interface:Node"]
+    stream = next((i for i, p in nodes if p.get("node.name") == node_name), None)
+    mics = {p["node.name"]: p for _, p in nodes
+            if p.get("media.class") == "Audio/Source" and p.get("device.api") == "alsa"}
+    if stream is None or aux not in mics:
+        return None
+    plugged = is_plugged(objs, port) if pretend is None else pretend
+    want = aux
+    if not plugged:
+        # the laptop's own mic is on the same sound device as the jack; else take any other mic
+        others = [n for n in mics if n != aux]
+        same = [n for n in others if mics[n].get("device.id") == mics[aux].get("device.id")]
+        want = (same or others or [aux])[0]
+    if (stream, want) != last:
+        subprocess.run(["pw-metadata", str(stream), "target.object", str(mics[want]["object.serial"]), "Spa:Id"],
+                       stdout=subprocess.DEVNULL, check=True, timeout=10)
+        log(f"jack {'plugged' if plugged else 'empty'}: using {want}")
+    return stream, want
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--pretend", choices=["yes", "no"])
+    ap.add_argument("--node", default="capture.aux_mic_enhanced")
+    a = ap.parse_args()
+    # the aux mic: the hardware source named in the config, e.g. alsa_input....HiFi__Mic2__source
+    m = re.search(r'target\.object\s*=\s*"(alsa_input[^"]*)"', open(CONF).read())
+    port = re.search(r"__([^_]+)__source$", m.group(1)) if m else None
+    if not port:
+        log("this mic has no jack that can be followed; nothing to do")
+        return 0
+    aux, port = m.group(1), port.group(1)
+    pretend = None if a.pretend is None else a.pretend == "yes"
+
+    mon = None
+    if not (a.once or a.pretend):
+        # start watching before the first check, so no change is missed
+        mon = subprocess.Popen(["pw-dump", "-m"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    state = None
+    for _ in range(20):                                  # the stream may need a moment to appear
+        state = apply(aux, port, a.node, None, pretend)
+        if state:
+            break
+        time.sleep(0.25)
+    if mon is None:
+        return 0 if state else 1
+
+    # the sound device is printed again, with its jack (e.g. "[In] Mic2"), when something is plugged in or out
+    mark, tail, due = re.compile(re.escape(port.encode()) + rb'"'), b"", None
+    while True:
+        ready, _, _ = select.select([mon.stdout], [], [], None if due is None else max(0, due - time.monotonic()))
+        if ready:
+            data = os.read(mon.stdout.fileno(), 65536)
+            if not data:
+                return 1                                 # PipeWire went away; systemd starts us again
+            if mark.search(tail + data):
+                due = time.monotonic() + 0.4             # let it settle first
+            tail = data[-64:]
+        if due is not None and time.monotonic() >= due:
+            due = None
+            state = apply(aux, port, a.node, state) or state
+
+
+if __name__ == "__main__":
+    sys.exit(main())

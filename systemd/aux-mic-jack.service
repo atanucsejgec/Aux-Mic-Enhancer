@@ -1,0 +1,9 @@
+[Unit]
+Description=Aux Mic (Enhanced) - switch between the aux mic and the built-in mic
+After=aux-mic-enhanced.service
+BindsTo=aux-mic-enhanced.service
+
+[Service]
+ExecStart=%h/.local/bin/aux-mic-jack
+Restart=on-failure
+RestartSec=1

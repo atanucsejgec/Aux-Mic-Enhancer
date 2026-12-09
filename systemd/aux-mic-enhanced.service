@@ -2,6 +2,7 @@
 Description=Aux Mic (Enhanced) - noise suppression, echo cancel, auto gain
 After=pipewire.service wireplumber.service
 Requires=pipewire.service
+Wants=aux-mic-jack.service
 
 [Service]
 ExecStart=/usr/bin/pipewire -c aux-mic-enhanced.conf

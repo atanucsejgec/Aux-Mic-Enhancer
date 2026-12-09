@@ -3,9 +3,11 @@
 //  * Click the mic icon  -> switch the enhanced aux mic on/off (runs ~/.local/bin/aux-mic-toggle).
 //  * Press Page Up        -> start voice typing: runs ~/.local/bin/voice-type and types every phrase
 //                            it hears into the focused window. Press Page Up again to stop.
+//                            "new line" / "new paragraph" start a new line, "scratch that" deletes the last
+//                            phrase, "enter" on its own presses the real Enter key.
 //  * Press Page Down      -> take a screenshot of the whole screen and open ~/.local/bin/screen-lens on it:
 //                            all the text on screen becomes selectable, like Google Lens. Page Down again
-//                            (or Esc) closes it.
+//                            (or Esc) closes it. Page Down is only taken over when screen-lens is installed.
 //
 // Background behind the icon: orange = voice typing is getting ready or finishing (wait), one short red
 // flash = ready, speak now. Otherwise none; a mic with sound waves means it is on.
@@ -31,6 +33,8 @@ const HOTKEY = 'Page_Up';
 const LENS_HOTKEY = 'Page_Down';
 const READY_FLASH_MS = 2000;
 const PILL = 'border-radius: 12px; padding: 2px 7px;';
+const EARLY_STOP_MS = 3000;   // longest wait for the engine's first line before a stop is sent anyway
+const UNDO_DEPTH = 50;        // how many typed phrases "scratch that" can take back, one at a time
 
 const Indicator = GObject.registerClass(
 class AuxMicIndicator extends PanelMenu.Button {
@@ -42,9 +46,12 @@ class AuxMicIndicator extends PanelMenu.Button {
         this.add_child(this._pill);
         this._busy = false;
         this._on = false;
-        this._dictation = null;      // {proc, stdout, cancel}
+        this._dictation = null;      // {proc, stdout, cancel, alive, stopWanted, stopTimer}
         this._dictState = null;      // 'busy' (wait) | 'listening' (speak now)
-        this._typedOnce = false;
+        this._needSpace = false;     // put a space before the next phrase
+        this._typed = [];            // what voice typing typed, newest last: {win, n, needSpace}
+        this._spokenWin = null;      // window that had the focus when the current phrase was finished
+        this._destroyed = false;
         this._lens = null;           // running screen-lens process
         this._lensBusy = false;      // screenshot being taken
 
@@ -60,6 +67,8 @@ class AuxMicIndicator extends PanelMenu.Button {
         this._sub = bus.signal_subscribe('org.freedesktop.systemd1', 'org.freedesktop.DBus.Properties',
             'PropertiesChanged', '/org/freedesktop/systemd1/unit/aux_2dmic_2denhanced_2eservice', null,
             Gio.DBusSignalFlags.NONE, () => this._refresh());
+        // "scratch that" may only delete our own text: forget it as soon as another window gets the focus
+        this._focusId = global.display.connect('notify::focus-window', () => { this._typed = []; });
         this._refresh();
         this._grabHotkey();
     }
@@ -67,8 +76,13 @@ class AuxMicIndicator extends PanelMenu.Button {
     // ---------- Page Up / Page Down ----------
     _grabHotkey() {
         this._actions = new Map();   // action id -> handler
-        for (const [key, handler] of [[HOTKEY, () => this._toggleDictation()], [LENS_HOTKEY, () => this._toggleLens()]]) {
-            const action = global.display.grab_accelerator(key, Meta.KeyBindingFlags.NONE);
+        const keys = [[HOTKEY, () => this._toggleDictation()]];
+        // Without Screen Lens, Page Down stays a normal key (install it, then log out and in once)
+        if (GLib.file_test(SCREEN_LENS, GLib.FileTest.IS_EXECUTABLE))
+            keys.push([LENS_HOTKEY, () => this._toggleLens()]);
+        for (const [key, handler] of keys) {
+            // IGNORE_AUTOREPEAT: holding the key down is one press, not start-stop-start-stop
+            const action = global.display.grab_accelerator(key, Meta.KeyBindingFlags.IGNORE_AUTOREPEAT);
             if (action === Meta.KeyBindingAction.NONE) {
                 Main.notify('Aux Mic Enhance', `Could not take over the ${key} key (another app is using it).`);
                 continue;
@@ -139,14 +153,17 @@ class AuxMicIndicator extends PanelMenu.Button {
             return;
         }
         const stdout = new Gio.DataInputStream({base_stream: proc.get_stdout_pipe(), close_base_stream: true});
-        const d = {proc, stdout, cancel: new Gio.Cancellable()};
+        const d = {proc, stdout, cancel: new Gio.Cancellable(), alive: false, stopWanted: false, stopTimer: 0};
         this._dictation = d;
-        this._typedOnce = false;
+        this._needSpace = false;
+        this._typed = [];
+        this._spokenWin = null;
         this._stopping = false;
         this._dictState = 'busy';       // until the engine says the mic is ready
         this._show();
         this._readLine(d);
         proc.wait_async(null, () => {
+            this._clearStopTimer(d);
             if (this._dictation === d) {
                 this._dictation = null;
                 this._dictState = null;
@@ -158,12 +175,29 @@ class AuxMicIndicator extends PanelMenu.Button {
 
     _stopDictation() {
         // SIGTERM: the engine finishes the phrase you were saying, types it, then exits
-        if (!this._dictation) return;
+        const d = this._dictation;
+        if (!d) return;
         this._stopping = true;
-        this._dictation.proc.send_signal(15);
         this._dictState = 'busy';
         this._endFlash();
         this._show();
+        if (d.alive) {
+            d.proc.send_signal(15);
+        } else if (!d.stopWanted) {
+            // Stopped right after starting: a signal now could kill the engine before it is able to
+            // clean up (mic left on). Send it when its first line arrives; after 3 s in any case.
+            d.stopWanted = true;
+            d.stopTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, EARLY_STOP_MS, () => {
+                d.stopTimer = 0;
+                d.proc.send_signal(15);
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+    }
+
+    _clearStopTimer(d) {
+        if (d.stopTimer) GLib.source_remove(d.stopTimer);
+        d.stopTimer = 0;
     }
 
     _readLine(d) {
@@ -171,6 +205,13 @@ class AuxMicIndicator extends PanelMenu.Button {
             let line;
             try { [line] = s.read_line_finish_utf8(res); } catch { line = null; }
             if (line === null) return;   // end of output
+            if (!d.alive) {
+                d.alive = true;          // the engine is running and understands the stop signal
+                if (d.stopWanted) {
+                    this._clearStopTimer(d);
+                    d.proc.send_signal(15);
+                }
+            }
             this._onEngineLine(line);
             this._readLine(d);
         });
@@ -181,10 +222,35 @@ class AuxMicIndicator extends PanelMenu.Button {
         const kind = sp < 0 ? line : line.slice(0, sp);
         const msg = sp < 0 ? '' : line.slice(sp + 1);
         if (kind === 'TEXT' && msg) {
-            this._typeText((this._typedOnce ? ' ' : '') + msg);
-            this._typedOnce = true;
+            const text = (this._needSpace ? ' ' : '') + msg;
+            this._remember([...text].length);
+            this._typeText(text);
+            this._needSpace = true;
+        } else if (kind === 'KEY') {
+            // "new line" / "new paragraph": KEY enter|shift-enter [count]
+            const [key, count] = msg.split(' ');
+            const n = Math.min(Math.max(parseInt(count) || 1, 1), 4);
+            if (key === 'enter' || key === 'shift-enter') {
+                this._remember(n);
+                this._press(Clutter.KEY_Return, n, key === 'shift-enter');
+                this._needSpace = false;
+            }
+        } else if (kind === 'UNDO') {
+            this._undo();
+        } else if (kind === 'SUBMIT') {
+            // "enter" on its own: one real Enter key press (sends the chat message, runs the command).
+            // Only into the window that had the focus when the word was spoken; otherwise nothing.
+            const win = this._focusWindow();
+            if (win && win === this._spokenWin) {
+                this._press(Clutter.KEY_Return, 1, false);
+                this._typed = [];        // it is sent: "scratch that" has nothing to take back
+                this._needSpace = false;
+            }
+        } else if (kind === 'STATUS' && msg === 'transcribing') {
+            // a phrase was just finished (the engine keeps listening meanwhile): remember where it was said
+            this._spokenWin = this._focusWindow();
         } else if (kind === 'STATUS' && msg === 'listening') {
-            // Ready: red until it is stopped. "transcribing" is ignored on purpose, because it keeps
+            // Ready: red until it is stopped. "transcribing" does not change the icon, because it keeps
             // listening meanwhile. After Page Up stops it, stay orange until the last phrase is typed.
             // The engine repeats "listening" after every phrase; only the first one flashes red.
             if (this._dictation && !this._stopping && this._dictState !== 'listening') {
@@ -211,6 +277,44 @@ class AuxMicIndicator extends PanelMenu.Button {
         this._flashId = 0;
     }
 
+    _focusWindow() {
+        return global.display.focus_window;
+    }
+
+    _remember(n) {
+        this._typed.push({win: this._focusWindow(), n, needSpace: this._needSpace});
+        if (this._typed.length > UNDO_DEPTH) this._typed.shift();
+    }
+
+    _undo() {
+        // "scratch that": delete the last phrase (or new line) voice typing put there. Only our own
+        // text, and only while the same window still has the focus; otherwise do nothing.
+        const last = this._typed.pop();
+        if (!last) return;
+        if (!last.win || last.win !== this._focusWindow()) { this._typed = []; return; }
+        this._press(Clutter.KEY_BackSpace, last.n, false);
+        this._needSpace = last.needSpace;
+    }
+
+    _keyboard() {
+        if (!this._vkbd) {
+            const seat = Clutter.get_default_backend().get_default_seat();
+            this._vkbd = seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+        }
+        return this._vkbd;
+    }
+
+    _press(keyval, times, shift) {
+        const kbd = this._keyboard();
+        let t = GLib.get_monotonic_time();
+        if (shift) kbd.notify_keyval(t++, Clutter.KEY_Shift_L, Clutter.KeyState.PRESSED);
+        for (let i = 0; i < times; i++) {
+            kbd.notify_keyval(t++, keyval, Clutter.KeyState.PRESSED);
+            kbd.notify_keyval(t++, keyval, Clutter.KeyState.RELEASED);
+        }
+        if (shift) kbd.notify_keyval(t++, Clutter.KEY_Shift_L, Clutter.KeyState.RELEASED);
+    }
+
     _typeText(text) {
         // Prefer the input-method path (exact text, any language) when the focused app supports it,
         // otherwise press the keys through a virtual keyboard.
@@ -218,15 +322,12 @@ class AuxMicIndicator extends PanelMenu.Button {
         if (im && im.currentFocus) {
             try { im.commit(text); return; } catch { /* fall back to key presses */ }
         }
-        if (!this._vkbd) {
-            const seat = Clutter.get_default_backend().get_default_seat();
-            this._vkbd = seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
-        }
+        const kbd = this._keyboard();
         let t = GLib.get_monotonic_time();
         for (const ch of text) {
             const keyval = Clutter.unicode_to_keysym(ch.codePointAt(0));
-            this._vkbd.notify_keyval(t++, keyval, Clutter.KeyState.PRESSED);
-            this._vkbd.notify_keyval(t++, keyval, Clutter.KeyState.RELEASED);
+            kbd.notify_keyval(t++, keyval, Clutter.KeyState.PRESSED);
+            kbd.notify_keyval(t++, keyval, Clutter.KeyState.RELEASED);
         }
     }
 
@@ -255,6 +356,7 @@ class AuxMicIndicator extends PanelMenu.Button {
     }
 
     _show() {
+        if (this._destroyed) return;   // a late answer from systemd after the extension was switched off
         let color, name;
         if (this._dictState === 'listening') [color, name] = [this._flashId ? '#e01b24' : null, 'Voice typing: speak now'];
         else if (this._dictState === 'busy') [color, name] = ['#e66100', 'Voice typing: please wait'];
@@ -284,9 +386,14 @@ class AuxMicIndicator extends PanelMenu.Button {
     }
 
     destroy() {
+        this._destroyed = true;
         this._endFlash();
         this._releaseHotkey();
+        if (this._focusId) global.display.disconnect(this._focusId);
+        this._focusId = 0;
+        this._typed = [];
         if (this._dictation) {
+            this._clearStopTimer(this._dictation);
             this._dictation.cancel.cancel();
             this._dictation.proc.send_signal(15);
             this._dictation = null;

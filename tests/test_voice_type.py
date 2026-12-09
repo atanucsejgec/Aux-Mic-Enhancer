@@ -1,0 +1,712 @@
+#!/usr/bin/env python3
+"""Tests for voice-type. They need no GPU, no microphone, no whisper.cpp and no sound system:
+every outside program (whisper-cli, whisper-server, pw-record, systemctl, aux-mic-toggle ...) is
+replaced by a small stand-in that writes what it was asked to do into a log file.
+
+    python3 -m unittest discover -s tests -v
+"""
+import array, http.server, importlib.machinery, importlib.util, json, math, os, random, shutil, signal, stat
+import subprocess, sys, tempfile, textwrap, threading, time, unittest, wave
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ENGINE = os.path.join(REPO, "voice-type", "voice-type")
+
+loader = importlib.machinery.SourceFileLoader("voice_type", ENGINE)
+spec = importlib.util.spec_from_loader("voice_type", loader)
+vt = importlib.util.module_from_spec(spec)
+sys.dont_write_bytecode = True
+loader.exec_module(vt)
+
+RATE = 16000
+
+
+# ---- sounds ---------------------------------------------------------------------------------
+def pcm(samples):
+    return array.array("h", [max(-32768, min(32767, int(v))) for v in samples]).tobytes()
+
+
+def voice(ms, pitch=140, level=6000):
+    """Something voice-like: a pitch with overtones up to 3 kHz (like a vowel)."""
+    n = RATE * ms // 1000
+    out = []
+    for i in range(n):
+        t = i / RATE
+        f = pitch * (1 + 0.03 * math.sin(2 * math.pi * 3 * t))          # the pitch moves a little, as in speech
+        v = sum(math.sin(2 * math.pi * k * f * t) / k * (2.0 if 500 < k * pitch < 1400 else 1.0)
+                for k in range(1, int(3000 / pitch)))
+        out.append(level * v / 3)
+    return pcm(out)
+
+
+def silence(ms):
+    return b"\0\0" * (RATE * ms // 1000)
+
+
+def hiss(ms, level=6000, seed=1):
+    rnd = random.Random(seed)
+    return pcm(rnd.uniform(-level, level) for _ in range(RATE * ms // 1000))
+
+
+def hum(ms, level=8000):
+    return pcm(level * math.sin(2 * math.pi * 100 * i / RATE) for i in range(RATE * ms // 1000))
+
+
+def clicks(ms, seed=2):
+    rnd = random.Random(seed)
+    s = [0.0] * (RATE * ms // 1000)
+    for _ in range(ms // 150):
+        p = rnd.randrange(0, len(s) - 300)
+        for i in range(300):
+            s[p + i] += 20000 * math.exp(-i / 40) * rnd.uniform(-1, 1)
+    return pcm(s)
+
+
+def frames(data):
+    return [data[i:i + vt.BYTES_PER_FRAME] for i in range(0, len(data) - vt.BYTES_PER_FRAME + 1, vt.BYTES_PER_FRAME)]
+
+
+# ---- pure functions -------------------------------------------------------------------------
+class FakeText(unittest.TestCase):
+    def test_groups(self):
+        for t in ("Thanks for watching!", "you", "The End", "Blank audio", ".", "Please subscribe.", "So",
+                  "Sous-titrage Soci\u00e9t\u00e9 Radio-Canada"):
+            self.assertEqual(vt.fake_group(t), "never", t)
+        for t in ("Thank you.", "Thank you very much.", "Thank you. Thank you. Thank you."):
+            self.assertEqual(vt.fake_group(t), "strict", t)
+        for t in ("Yes.", "No", "Okay.", "OK", "Thanks.", "Bye.", "Yeah", "No. No."):
+            self.assertEqual(vt.fake_group(t), "soft", t)
+        for t in ("Yes, I think so.", "Thank you for the report.", "No problem", "Enter.", "New line."):
+            self.assertIsNone(vt.fake_group(t), t)
+
+    def test_voice_evidence(self):
+        total, longest = vt.voice_evidence(silence(200) + voice(400) + silence(200))
+        self.assertGreaterEqual(total, 300)
+        self.assertGreaterEqual(longest, 200)
+        for name, sound in (("hiss", hiss(1500)), ("hum", hum(1500)), ("clicks", clicks(1500)), ("silence", silence(1500))):
+            self.assertLess(vt.voice_evidence(sound)[0], vt.ANY_VOICE_MS, name)
+        self.assertGreaterEqual(vt.voice_evidence(voice(2000), 60)[0], 60)      # early exit still says yes
+
+    def test_short_words_need_a_real_voice(self):
+        spoken = silence(300) + voice(350) + silence(300)
+        for word in ("Yes.", "No.", "Okay.", "Thanks.", "Thank you."):
+            self.assertTrue(vt.keep_phrase(word, spoken)[0], word)
+            self.assertTrue(vt.keep_phrase(word, spoken, word_p=0.8)[0], word)
+        for name, noise in (("hiss", hiss(1200)), ("hum", hum(1200)), ("clicks", clicks(1200)), ("silence", silence(1200))):
+            for word in ("Yes.", "Okay.", "Thank you.", "Thank you. Thank you."):
+                self.assertFalse(vt.keep_phrase(word, noise)[0], f"{word} on {name}")
+
+    def test_thank_you_is_strictest(self):
+        short = silence(300) + voice(150) + silence(300)             # enough for "yes", not for "thank you"
+        self.assertTrue(vt.keep_phrase("Yes.", short)[0])
+        self.assertFalse(vt.keep_phrase("Thank you.", short)[0])
+        spoken = silence(300) + voice(400) + silence(300)
+        self.assertTrue(vt.keep_phrase("Yes.", spoken, word_p=0.45)[0])
+        self.assertFalse(vt.keep_phrase("Thank you.", spoken, word_p=0.45)[0])   # Whisper was guessing
+        self.assertFalse(vt.keep_phrase("Yes.", spoken, word_p=0.2)[0])
+
+    def test_never_group_is_dropped_even_with_a_voice(self):
+        spoken = voice(600)
+        for t in ("Thanks for watching!", "you", "The end."):
+            self.assertFalse(vt.keep_phrase(t, spoken, word_p=0.99)[0], t)
+        self.assertTrue(vt.keep_phrase("Send the report today.", hiss(500))[0])   # normal text is not judged here
+
+
+class Commands(unittest.TestCase):
+    def test_whole_phrase_only(self):
+        self.assertEqual(vt.command_for("New line."), "line")
+        self.assertEqual(vt.command_for("new paragraph"), "paragraph")
+        self.assertEqual(vt.command_for("Scratch that!"), "undo")
+        self.assertEqual(vt.command_for("Enter."), "submit")
+        self.assertEqual(vt.command_for(" ENTER "), "submit")
+        for t in ("Enter your name", "Press the enter key", "Enter. Enter.", "enter enter", "Start a new line here",
+                  "scratch that idea", "center", "Intel."):
+            self.assertIsNone(vt.command_for(t), t)
+
+
+class Hint(unittest.TestCase):
+    def test_words_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "w.txt")
+            with open(p, "w") as f:
+                f.write("# my words\nPipeWire\n\nKubernetes  # cluster\nPipeWire\n" + "\n".join(f"word{i:03d}xxxxxxxx" for i in range(100)))
+            words = vt.load_words(p)
+            self.assertTrue(words.startswith("PipeWire, Kubernetes, word000"))
+            self.assertLessEqual(len(words), vt.WORDS_MAX + 1)
+            self.assertEqual(vt.load_words(os.path.join(d, "missing.txt")), "")
+
+    def test_prompt_is_capped(self):
+        p = vt.build_prompt("A, B.", "word " * 200)
+        self.assertLessEqual(len(p), 6 + vt.PREVIOUS_MAX)
+        self.assertTrue(p.startswith("A, B. word"))
+        self.assertEqual(vt.build_prompt("", ""), "")
+
+    def test_echo_of_the_prompt(self):
+        prompt = "PipeWire, Kubernetes. I asked him to send the report yesterday."
+        self.assertTrue(vt.echoes_prompt("I asked him to send the report.", prompt))
+        self.assertTrue(vt.echoes_prompt("Kubernetes", prompt))
+        self.assertFalse(vt.echoes_prompt("He sent the report this morning.", prompt))
+        self.assertFalse(vt.echoes_prompt("", prompt))
+
+    def test_clean_text(self):
+        self.assertEqual(vt.clean_text(" [BLANK_AUDIO]  Hello \n (music) there "), "Hello there")
+        self.assertEqual(vt.clean_text("It’s “fine” — really…"), "It's \"fine\" - really...")
+
+
+class Diagnostics(unittest.TestCase):
+    LIST = ("ggml_vulkan: Found 2 Vulkan devices:\n"
+            "ggml_vulkan: 0 = AMD Radeon Graphics (RADV RENOIR) (radv) | uma: 1 | fp16: 1\n"
+            "ggml_vulkan: 1 = NVIDIA GeForce RTX 3050 Ti Laptop GPU (NVIDIA) | uma: 0 | fp16: 1\n")
+
+    def tr(self, dev):
+        cfg = {"WHISPER_DIR": "/nonexistent", "WHISPER_DEVICE": dev, "VOICE_SERVER": "0", "VOICE_SERVER_PORT": "8178",
+               "VOICE_WORDS_FILE": "/nonexistent", "VOICE_PROMPT": "0", "VOICE_COMMANDS": "1", "VOICE_NEED_VOICE": "1",
+               "VOICE_NEWLINE_KEY": "shift-enter", "VOICE_LANG": "en", "WHISPER_MODEL": ""}
+        return vt.Transcriber(cfg)
+
+    def test_gpu_names(self):
+        self.assertEqual(vt.gpu_names(self.LIST), [("0", "AMD Radeon Graphics"), ("1", "NVIDIA GeForce RTX 3050 Ti Laptop GPU")])
+
+    def test_wrong_gpu_number(self):
+        gpus = vt.gpu_names(self.LIST)
+        self.assertIsNone(self.tr("1").gpu_problem(gpus))
+        self.assertIsNone(self.tr("cpu").gpu_problem(gpus))
+        self.assertIsNone(self.tr("3").gpu_problem(None))                      # can't tell: say nothing
+        msg = self.tr("3").gpu_problem(gpus)
+        self.assertIn("WHISPER_DEVICE=3 is not a GPU of this computer", msg)
+        self.assertIn("1 = NVIDIA GeForce RTX 3050 Ti Laptop GPU", msg)
+        self.assertIn("WHISPER_DEVICE=cpu", self.tr("0").gpu_problem([]))
+
+    def test_changed_model_restarts_the_server(self):
+        # a stand-in "server" process whose command line shows the model and GPU it was started with
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)", "-m", "/models/old.bin", "-dev", "1"])
+        real_run = vt.subprocess.run
+        vt.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=f"{child.pid}\n", stderr="")
+        try:
+            same, other_model, other_gpu = self.tr("1"), self.tr("1"), self.tr("0")
+            same.cfg["WHISPER_MODEL"] = "/models/old.bin"
+            other_model.cfg["WHISPER_MODEL"] = "/models/new.bin"
+            other_gpu.cfg["WHISPER_MODEL"] = "/models/old.bin"
+            self.assertTrue(same.server_matches())
+            self.assertFalse(other_model.server_matches())
+            self.assertFalse(other_gpu.server_matches())
+        finally:
+            vt.subprocess.run = real_run
+            child.kill(); child.wait()
+
+    def test_server_answer(self):
+        body = json.dumps({"text": " Yes.\n", "segments": [{"words": [
+            {"word": " Yes", "probability": 0.65}, {"word": ".", "probability": 0.5}]}]})
+        self.assertEqual(vt.Transcriber.read_server(body), (" Yes.\n", 0.65))
+        self.assertEqual(vt.Transcriber.read_server(" plain text\n"), (" plain text\n", None))
+        with self.assertRaises(vt.WhisperError):
+            vt.Transcriber.read_server('{"error": "no audio"}')
+
+
+class Settings(unittest.TestCase):
+    def test_defaults_and_mistakes(self):
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, ".config"))
+            with open(os.path.join(home, ".config", "voice-type.conf"), "w") as f:
+                f.write('# comment\nWHISPER_DIR="$HOME/w"\nVOICE_PAUSE_MS = abc\nVOICE_LANG=en\n')
+            old = dict(os.environ)
+            try:
+                for k in list(os.environ):
+                    if k.startswith(("VOICE_", "WHISPER_")):
+                        del os.environ[k]
+                os.environ["HOME"] = home
+                cfg = vt.load_settings()
+            finally:
+                os.environ.clear()
+                os.environ.update(old)
+            self.assertEqual(cfg["WHISPER_DIR"], home + "/w")
+            self.assertEqual(cfg["VOICE_MIC_LINGER_S"], "45")
+            self.assertEqual(cfg["VOICE_NEWLINE_KEY"], "shift-enter")
+            self.assertEqual(vt.number(cfg, "VOICE_PAUSE_MS", 700), 700.0)      # "abc" does not crash it
+            self.assertEqual(vt.number(cfg, "VOICE_IDLE_STOP_S", 60), 60.0)
+
+
+class Cutting(unittest.TestCase):
+    def run_seg(self, data, **kw):
+        seg, events = vt.Segmenter(**kw), []
+        for f in frames(data):
+            events += seg.feed(f)
+        return seg, events + seg.flush()
+
+    def test_one_phrase(self):
+        seg, ev = self.run_seg(silence(600) + voice(900) + silence(1200))
+        self.assertEqual([e[0] for e in ev], ["ready", "phrase"])
+        self.assertGreater(ev[1][2], 0.9)                       # the phrase with some silence around it
+        self.assertLess(ev[1][2], 2.2)
+
+    def test_two_phrases_and_a_click(self):
+        click = pcm([20000] * 200) + silence(20)
+        seg, ev = self.run_seg(silence(600) + voice(700) + silence(1000) + click + silence(1000) + voice(700) + silence(1000))
+        self.assertEqual([e[0] for e in ev], ["ready", "phrase", "phrase"])
+
+    def test_quiet_sound_is_ignored(self):
+        seg, ev = self.run_seg(silence(600) + voice(900, level=120) + silence(1200))
+        self.assertEqual([e[0] for e in ev], ["ready"])
+
+    def test_switch_on_pop(self):
+        seg, ev = self.run_seg(hum(400, level=20000) + silence(500) + voice(800) + silence(1000))
+        self.assertEqual([e[0] for e in ev], ["ready", "phrase"])        # the pop itself is not a phrase
+        loud_forever = self.run_seg(hiss(4000, level=20000))[0]
+        self.assertTrue(loud_forever.ready)                              # gives up waiting after 3 s
+
+    def test_phrase_being_spoken_at_stop(self):
+        seg, ev = self.run_seg(silence(600) + voice(900))
+        self.assertEqual([e[0] for e in ev], ["ready", "phrase"])
+
+
+# ---- the whole engine with stand-in programs ------------------------------------------------------
+STUBS = {
+    "systemctl": r'''
+        #!/bin/sh
+        echo "systemctl $*" >> "$STUB_LOG"
+        case "$*" in
+          *"is-active --quiet aux-mic-enhanced"*) [ -e "$STUB_STATE/enhance-on" ] ;;
+          *"is-active --quiet voice-type-mic-linger"*) [ -e "$STUB_STATE/linger-on" ] ;;
+          *"stop voice-type-mic-linger"*) rm -f "$STUB_STATE/linger-on" ;;
+          *"is-active voice-type-server"*) echo inactive; exit 3 ;;
+          *"show -p MainPID"*) echo 0 ;;
+        esac
+    ''',
+    "systemd-run": r'''
+        #!/bin/sh
+        echo "systemd-run $*" >> "$STUB_LOG"
+        case "$*" in *"--unit=voice-type-mic-linger"*) : > "$STUB_STATE/linger-on" ;; esac
+        exit 0
+    ''',
+    "aux-mic-toggle": r'''
+        #!/bin/sh
+        echo "aux-mic-toggle $* from_voice_type=${AUX_MIC_FROM_VOICE_TYPE:-} quiet=${AUX_MIC_QUIET:-}" >> "$STUB_LOG"
+        sleep "${STUB_TOGGLE_SLEEP:-0.3}"
+        if [ "$1" = on ]; then : > "$STUB_STATE/enhance-on"; else rm -f "$STUB_STATE/enhance-on"; fi
+    ''',
+    "pw-dump": r'''
+        #!/bin/sh
+        [ -e "$STUB_STATE/enhance-on" ] && echo '[{"info": {"props": {"node.name": "aux_mic_enhanced"}}}]' || echo '[]'
+    ''',
+    "pw-link": r'''
+        #!/bin/sh
+        [ -e "$STUB_STATE/meeting" ] && printf 'aux_mic_enhanced:capture_MONO\n  |-> Google Meet:input_MONO\n'
+        exit 0
+    ''',
+    "pw-record": r'''
+        #!/usr/bin/env python3
+        # stands in for the microphone: plays $STUB_AUDIO (if any) at real speed, then silence for ever
+        import os, sys, time, wave
+        with open(os.environ["STUB_LOG"], "a") as f:
+            f.write("pw-record " + " ".join(sys.argv[1:]) + "\n")
+        data = b""
+        if os.environ.get("STUB_AUDIO"):
+            w = wave.open(os.environ["STUB_AUDIO"]); data = w.readframes(w.getnframes())
+        out, pos = sys.stdout.buffer, 0
+        while True:
+            chunk = data[pos:pos + 960] or b"\0" * 960
+            pos += 960
+            out.write(chunk.ljust(960, b"\0")); out.flush()
+            time.sleep(0.03 / float(os.environ.get("STUB_SPEED", "1")))
+    ''',
+    "ss": "#!/bin/sh\nexit 0\n",
+    "journalctl": "#!/bin/sh\necho 'whisper-server: failed to start'\n",
+    "notify-send": '#!/bin/sh\necho "notify-send $*" >> "$STUB_LOG"\n',
+}
+WHISPER_CLI = r'''
+    #!/bin/sh
+    # stands in for whisper-cli: "hears" whatever $STUB_HEARS says
+    echo "whisper-cli $*" >> "$STUB_LOG"
+    [ -n "${STUB_CLI_FAIL:-}" ] && { echo "error: failed to initialize whisper context" >&2; exit 3; }
+    printf '%s\n' "${STUB_HEARS:-Hello world.}"
+'''
+
+
+def write_exe(path, text):
+    with open(path, "w") as f:
+        f.write(textwrap.dedent(text).lstrip())
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+
+
+def write_wav(path, data):
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE); w.writeframes(data)
+
+
+class FakeServer:
+    """A stand-in whisper-server: answers like the real one and remembers what it was sent."""
+
+    def __init__(self, hears="Hello from the server.", word_p=0.9):
+        self.requests, self.hears, self.word_p = [], hears, word_p
+        owner = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(200); self.end_headers(); self.wfile.write(b"<html>Whisper.cpp Server</html>")
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"])).split(b"RIFF")[0].decode("utf-8", "replace")
+                owner.requests.append(body)
+                heard = owner.hears(body) if callable(owner.hears) else owner.hears
+                answer = json.dumps({"text": " " + heard, "segments": [{"words": [
+                    {"word": " " + heard.split()[0], "probability": owner.word_p}]}]}) if heard else json.dumps({"text": "", "segments": []})
+                self.send_response(200); self.end_headers(); self.wfile.write(answer.encode())
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown(); self.httpd.server_close()
+
+
+class Engine(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="voice-type-test-")
+        self.home = os.path.join(self.dir, "home")
+        self.bin = os.path.join(self.dir, "bin")
+        self.state = os.path.join(self.dir, "state")
+        self.whisper = os.path.join(self.dir, "whisper")
+        self.log = os.path.join(self.dir, "log")
+        for d in (self.home + "/.config", self.home + "/.local/bin", self.bin, self.state,
+                  self.whisper + "/bin", self.whisper + "/models", self.dir + "/run"):
+            os.makedirs(d)
+        for name, text in STUBS.items():
+            write_exe(os.path.join(self.bin, name), text)
+        write_exe(self.whisper + "/bin/whisper-cli", WHISPER_CLI)
+        open(self.whisper + "/models/ggml-test.bin", "w").close()
+        open(self.log, "w").close()
+        self.env = {
+            "PATH": self.bin + ":/usr/bin:/bin", "HOME": self.home, "XDG_RUNTIME_DIR": self.dir + "/run",
+            "STUB_LOG": self.log, "STUB_STATE": self.state, "WHISPER_DIR": self.whisper, "VOICE_SERVER": "0",
+            "VOICE_IDLE_STOP_S": "0", "VOICE_WORDS_FILE": self.dir + "/words.txt", "LANG": "C.UTF-8",
+        }
+        # the stand-ins must be the ones that get run, never the real programs
+        for name in STUBS:
+            self.assertEqual(shutil.which(name, path=self.env["PATH"]), os.path.join(self.bin, name))
+        self.procs = []
+
+    def tearDown(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            if p.stdout:
+                p.stdout.close()
+        subprocess.run(["pkill", "-f", os.path.join(self.bin, "pw-record")], check=False)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def start(self, *args, **env):
+        p = subprocess.Popen([sys.executable, ENGINE, *args], env={**self.env, **env}, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True)
+        self.procs.append(p)
+        return p
+
+    def run_file(self, data, **env):
+        path = os.path.join(self.dir, "in.wav")
+        write_wav(path, data)
+        p = self.start(VOICE_SOURCE="none", VOICE_INPUT_FILE=path, **env)
+        out, _ = p.communicate(timeout=60)
+        return p.returncode, out.splitlines()
+
+    def logged(self):
+        with open(self.log) as f:
+            return f.read().splitlines()
+
+    def wait_line(self, p, wanted, timeout=20):
+        seen, end = [], time.time() + timeout
+        while time.time() < end:
+            line = p.stdout.readline()
+            if not line:
+                break
+            seen.append(line.rstrip("\n"))
+            if seen[-1] == wanted:
+                return seen
+        self.fail(f"never saw {wanted!r}; got {seen}")
+
+    SPOKEN = silence(600) + voice(900) + silence(1300)
+    NOISE = silence(600) + hiss(900) + silence(1300)
+
+    # -- what is typed
+    def test_a_phrase_is_typed(self):
+        code, out = self.run_file(self.SPOKEN)
+        self.assertEqual(code, 0)
+        self.assertEqual(out[0], "STATUS starting")
+        self.assertIn("TEXT Hello world.", out)
+        self.assertEqual(out[-1], "STATUS stopped")
+        self.assertFalse(os.listdir(self.dir + "/run"), "temporary sound files are removed")
+
+    def test_noise_types_nothing_and_whisper_is_not_even_asked(self):
+        code, out = self.run_file(self.NOISE, STUB_HEARS="Thank you.")
+        self.assertEqual([l for l in out if not l.startswith("STATUS")], [])
+        self.assertFalse([l for l in self.logged() if l.startswith("whisper-cli")])
+
+    def test_made_up_text_on_noise_is_dropped(self):
+        for hears in ("Thank you.", "Yes.", "Thanks for watching!", "Thank you. Thank you. Thank you."):
+            code, out = self.run_file(self.NOISE, STUB_HEARS=hears, VOICE_NEED_VOICE="0")
+            self.assertEqual([l for l in out if not l.startswith("STATUS")], [], hears)
+
+    def test_short_words_really_spoken_are_typed(self):
+        for hears in ("Yes.", "No.", "Okay.", "Thanks.", "Thank you."):
+            code, out = self.run_file(self.SPOKEN, STUB_HEARS=hears)
+            self.assertIn("TEXT " + hears, out)
+        code, out = self.run_file(self.SPOKEN, STUB_HEARS="Thanks for watching!")
+        self.assertEqual([l for l in out if l.startswith("TEXT")], [])
+
+    def test_spoken_commands(self):
+        for hears, line in (("New line.", "KEY shift-enter 1"), ("New paragraph.", "KEY shift-enter 2"),
+                            ("Scratch that.", "UNDO"), ("Enter.", "SUBMIT")):
+            code, out = self.run_file(self.SPOKEN, STUB_HEARS=hears)
+            self.assertEqual([l for l in out if not l.startswith("STATUS")], [line], hears)
+        code, out = self.run_file(self.SPOKEN, STUB_HEARS="New line.", VOICE_NEWLINE_KEY="enter")
+        self.assertIn("KEY enter 1", out)
+
+    def test_commands_can_be_switched_off(self):
+        for hears in ("New line.", "Scratch that.", "Enter."):
+            code, out = self.run_file(self.SPOKEN, STUB_HEARS=hears, VOICE_COMMANDS="0")
+            self.assertEqual([l for l in out if not l.startswith("STATUS")], ["TEXT " + hears])
+
+    def test_enter_only_as_the_whole_clearly_spoken_phrase(self):
+        for hears in ("Enter your name.", "Press the enter key.", "Enter. Enter."):
+            code, out = self.run_file(self.SPOKEN, STUB_HEARS=hears)
+            self.assertEqual([l for l in out if not l.startswith("STATUS")], ["TEXT " + hears])
+        # a blip that is too short to be a clearly spoken word: nothing at all happens
+        blip = silence(600) + voice(150) + hiss(300, level=3000) + silence(1300)
+        code, out = self.run_file(blip, STUB_HEARS="Enter.", VOICE_MIN_SPEECH_MS="90")
+        self.assertEqual([l for l in out if not l.startswith("STATUS")], [])
+        code, out = self.run_file(self.NOISE, STUB_HEARS="Enter.", VOICE_NEED_VOICE="0")
+        self.assertEqual([l for l in out if not l.startswith("STATUS")], [])
+
+    # -- failures are said, once, in one line
+    def test_whisper_failure_is_reported(self):
+        code, out = self.run_file(self.SPOKEN + self.SPOKEN, STUB_CLI_FAIL="1")
+        errors = [l for l in out if l.startswith("ERROR")]
+        self.assertEqual(len(errors), 1, out)
+        self.assertIn("whisper-cli failed: error: failed to initialize whisper context", errors[0])
+        self.assertIn("voice-type.conf", errors[0])
+        self.assertEqual(out[-1], "STATUS stopped")
+
+    def test_missing_whisper(self):
+        code, out = self.run_file(self.SPOKEN, WHISPER_DIR=self.dir + "/nowhere")
+        self.assertEqual(code, 1)
+        self.assertTrue(out[-1].startswith("ERROR whisper-cli not found"))
+
+    def test_dead_server_is_noticed_at_once(self):
+        write_exe(self.whisper + "/bin/whisper-server", "#!/bin/sh\nexit 1\n")
+        t0 = time.time()
+        code, out = self.run_file(self.SPOKEN, VOICE_SERVER="1", VOICE_SERVER_PORT="18999")
+        self.assertLess(time.time() - t0, 15)                      # not the 60 s it used to wait
+        self.assertTrue([l for l in out if l.startswith("ERROR whisper-server could not start")], out)
+        self.assertIn("TEXT Hello world.", out)                    # and whisper-cli took over
+
+    def test_wrong_gpu_number_is_explained(self):
+        write_exe(self.whisper + "/bin/whisper-server", "#!/bin/sh\n"
+                  "echo 'ggml_vulkan: 0 = Test GPU (TEST) | uma: 0 |'\n")
+        code, out = self.run_file(self.SPOKEN, VOICE_SERVER="0", WHISPER_DEVICE="4")
+        self.assertTrue([l for l in out if l.startswith("ERROR WHISPER_DEVICE=4 is not a GPU of this computer (0 = Test GPU)")], out)
+
+    # -- the server: your words, the previous phrase, and no echo of them
+    def with_server(self, server, data, **env):
+        write_exe(self.whisper + "/bin/whisper-server", "#!/bin/sh\nexit 0\n")
+        try:
+            return self.run_file(data, VOICE_SERVER="1", VOICE_SERVER_PORT=str(server.port), **env)
+        finally:
+            server.close()
+
+    def test_server_gets_words_and_previous_phrase(self):
+        with open(self.dir + "/words.txt", "w") as f:
+            f.write("Quorvex\n# comment\nZylphar\n")
+        heard = iter(["First phrase here.", "Second phrase."])
+        server = FakeServer(hears=lambda body: next(heard) if "warm" not in body and 'name="temperature"' in body else "")
+        code, out = self.with_server(server, self.SPOKEN + self.SPOKEN)
+        self.assertEqual([l for l in out if l.startswith("TEXT")], ["TEXT First phrase here.", "TEXT Second phrase."])
+        real = [r for r in server.requests if 'name="temperature"' in r]
+        self.assertIn("Quorvex, Zylphar.", real[0])
+        self.assertIn('name="max_context"', real[0])
+        self.assertIn("Quorvex, Zylphar. First phrase here.", real[1])
+        log = self.logged()
+        self.assertTrue([l for l in log if "systemd-run" in l and "--unit=voice-type-server-idle" in l and "--on-active=10m" in l], log)
+
+    def test_echo_of_the_hint_is_asked_again_without_it(self):
+        with open(self.dir + "/words.txt", "w") as f:
+            f.write("Kubernetes\n")
+        server = FakeServer(hears=lambda body: "" if 'name="temperature"' not in body
+                            else ("Kubernetes." if 'name="prompt"' in body else "Thank you."), word_p=0.3)
+        code, out = self.with_server(server, self.SPOKEN)
+        self.assertEqual([l for l in out if l.startswith("TEXT")], [])      # neither the echo nor the fake thanks
+        real = [r for r in server.requests if 'name="temperature"' in r]
+        self.assertEqual(len(real), 2)
+        self.assertNotIn('name="prompt"', real[1])
+
+    def test_low_confidence_short_word_from_server(self):
+        code, out = self.with_server(FakeServer(hears="Yes.", word_p=0.2), self.SPOKEN, VOICE_PROMPT="0")
+        self.assertEqual([l for l in out if l.startswith("TEXT")], [])
+        code, out = self.with_server(FakeServer(hears="Yes.", word_p=0.8), self.SPOKEN, VOICE_PROMPT="0")
+        self.assertIn("TEXT Yes.", out)
+
+    # -- the microphone: stop at any moment, and the mic is always given back
+    def stop_after(self, delay, wait_for="STATUS starting", **env):
+        p = self.start(**env)
+        self.wait_line(p, wait_for)
+        time.sleep(delay)
+        p.send_signal(signal.SIGTERM)
+        out, _ = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(out.splitlines()[-1], "STATUS stopped")
+        time.sleep(0.2)
+        return self.logged()
+
+    def test_stop_at_any_moment_gives_the_mic_back(self):
+        for delay in (0, 0.05, 0.15, 0.4, 0.8):                  # before, during and after "aux-mic-toggle on"
+            open(self.log, "w").close()
+            for f in os.listdir(self.state):
+                os.remove(os.path.join(self.state, f))
+            log = self.stop_after(delay, STUB_TOGGLE_SLEEP="0.5")
+            on = [l for l in log if l.startswith("aux-mic-toggle on")]
+            off = [l for l in log if l.startswith("aux-mic-toggle off")]
+            lingering = [l for l in log if "systemd-run" in l and "voice-type-mic-linger" in l]
+            if on:
+                self.assertTrue(off or lingering, f"stop after {delay} s left the mic on: {log}")
+                self.assertIn("from_voice_type=1 quiet=1", on[0])
+            else:
+                self.assertFalse(off or lingering, log)
+            self.assertFalse(subprocess.run(["pgrep", "-f", os.path.join(self.bin, "pw-record")],
+                                            capture_output=True).stdout, "the recorder is still running")
+
+    def test_early_stop_switches_off_at_once_and_normal_stop_lingers(self):
+        log = self.stop_after(0.1, STUB_TOGGLE_SLEEP="0.5")       # never got as far as listening
+        self.assertTrue([l for l in log if l.startswith("aux-mic-toggle off")], log)
+        self.assertFalse([l for l in log if "voice-type-mic-linger" in l and "systemd-run" in l], log)
+        open(self.log, "w").close()
+        log = self.stop_after(0.3, wait_for="STATUS listening")
+        linger = [l for l in log if "systemd-run" in l and "--unit=voice-type-mic-linger" in l]
+        self.assertTrue(linger and linger[0].endswith("--linger 45"), log)
+        self.assertFalse([l for l in log if l.startswith("aux-mic-toggle off")], log)
+
+    def test_linger_can_be_switched_off_and_respects_a_meeting(self):
+        log = self.stop_after(0.3, wait_for="STATUS listening", VOICE_MIC_LINGER_S="0")
+        self.assertTrue([l for l in log if l.startswith("aux-mic-toggle off")], log)
+        self.assertFalse([l for l in log if "systemd-run" in l], log)
+        open(self.log, "w").close(); os.remove(self.state + "/enhance-on") if os.path.exists(self.state + "/enhance-on") else None
+        open(self.state + "/meeting", "w").close()               # a meeting app records from the enhanced mic
+        log = self.stop_after(0.3, wait_for="STATUS listening", VOICE_MIC_LINGER_S="0")
+        self.assertFalse([l for l in log if l.startswith("aux-mic-toggle off")], log)
+
+    def test_mic_that_was_already_on_is_left_alone(self):
+        open(self.state + "/enhance-on", "w").close()            # you switched it on for a call
+        log = self.stop_after(0.3, wait_for="STATUS listening")
+        self.assertFalse([l for l in log if l.startswith("aux-mic-toggle") or "voice-type-mic-linger" in l and "systemd-run" in l], log)
+
+    def test_new_dictation_cancels_the_pending_switch_off(self):
+        open(self.state + "/enhance-on", "w").close()
+        open(self.state + "/linger-on", "w").close()             # a dictation ended a moment ago
+        log = self.stop_after(0.3, wait_for="STATUS listening")
+        self.assertIn("systemctl --user stop voice-type-mic-linger.service", log)
+        self.assertFalse([l for l in log if l.startswith("aux-mic-toggle")], log)   # no pop: the mic stayed open
+        self.assertTrue([l for l in log if "systemd-run" in l and "--unit=voice-type-mic-linger" in l], log)   # ours again
+
+    def test_idle_timer_is_set_even_on_an_early_stop(self):
+        write_exe(self.whisper + "/bin/whisper-server", "#!/bin/sh\nexit 0\n")
+        server = FakeServer()
+        try:
+            for delay in (0, 0.2):
+                open(self.log, "w").close()
+                log = self.stop_after(delay, VOICE_SERVER="1", VOICE_SERVER_PORT=str(server.port))
+                timers = [i for i, l in enumerate(log) if "systemd-run" in l and "--unit=voice-type-server-idle" in l]
+                cancels = [i for i, l in enumerate(log) if l == "systemctl --user stop voice-type-server-idle.timer"]
+                self.assertTrue(timers, log)
+                self.assertTrue(all(c < timers[-1] for c in cancels), f"the timer was cancelled after it was set: {log}")
+        finally:
+            server.close()
+
+    def test_auto_stop_after_silence(self):
+        p = self.start(VOICE_IDLE_STOP_S="1", STUB_SPEED="4")
+        out, _ = p.communicate(timeout=30)
+        self.assertEqual(out.splitlines()[-2:], ["STATUS timeout", "STATUS stopped"])
+        self.assertTrue([l for l in self.logged() if l.startswith("notify-send")])
+
+    def test_fake_text_does_not_reset_the_auto_stop(self):
+        # noise bursts that Whisper "hears" as "Thank you." must not keep dictation running
+        path = os.path.join(self.dir, "mic.wav")
+        write_wav(path, (silence(500) + hiss(600) + silence(900)) * 8)
+        p = self.start(VOICE_IDLE_STOP_S="3", STUB_SPEED="4", STUB_AUDIO=path, STUB_HEARS="Thank you.", VOICE_NEED_VOICE="0")
+        t0 = time.time()
+        out, _ = p.communicate(timeout=40)
+        self.assertIn("STATUS timeout", out.splitlines())
+        self.assertFalse([l for l in out.splitlines() if l.startswith("TEXT")])
+        self.assertLess(time.time() - t0, 6)
+
+    # -- keeping the mic open between dictations
+    def test_linger_switches_off_afterwards(self):
+        open(self.state + "/enhance-on", "w").close()
+        p = self.start("--linger", "1.2")
+        p.wait(timeout=15)
+        log = self.logged()
+        self.assertTrue([l for l in log if l.startswith("pw-record --target aux_mic_enhanced")], log)
+        self.assertTrue([l for l in log if l.startswith("aux-mic-toggle off from_voice_type=1")], log)
+        self.assertFalse(subprocess.run(["pgrep", "-f", os.path.join(self.bin, "pw-record")], capture_output=True).stdout)
+
+    def test_linger_never_switches_off_under_a_meeting(self):
+        open(self.state + "/enhance-on", "w").close()
+        open(self.state + "/meeting", "w").close()
+        self.start("--linger", "1.2").wait(timeout=15)
+        self.assertFalse([l for l in self.logged() if l.startswith("aux-mic-toggle")])
+
+    def test_linger_cancelled_leaves_the_mic_alone(self):
+        open(self.state + "/enhance-on", "w").close()
+        p = self.start("--linger", "30")
+        time.sleep(1.0)
+        p.send_signal(signal.SIGTERM)                            # a new dictation, or a click on the icon
+        self.assertEqual(p.wait(timeout=10), 0)
+        self.assertFalse([l for l in self.logged() if l.startswith("aux-mic-toggle")])
+        self.assertFalse(subprocess.run(["pgrep", "-f", os.path.join(self.bin, "pw-record")], capture_output=True).stdout)
+
+    def test_linger_ends_if_the_mic_was_switched_off_by_hand(self):
+        open(self.state + "/enhance-on", "w").close()
+        p = self.start("--linger", "30")
+        time.sleep(0.8)
+        os.remove(self.state + "/enhance-on")
+        self.assertEqual(p.wait(timeout=10), 0)
+        self.assertFalse([l for l in self.logged() if l.startswith("aux-mic-toggle")])
+
+
+@unittest.skipUnless(os.environ.get("TEST_REAL_TOGGLE") == "1",
+                     "runs the real bin/aux-mic-toggle against stand-in programs; set TEST_REAL_TOGGLE=1 (CI does)")
+class Toggle(unittest.TestCase):
+    """A click or command by the user cancels voice typing's pending switch-off; voice typing's own calls don't."""
+
+    def run_toggle(self, arg, **env):
+        d = tempfile.mkdtemp(prefix="toggle-test-")
+        try:
+            log = os.path.join(d, "log")
+            for name in ("systemctl", "wpctl", "notify-send"):
+                write_exe(os.path.join(d, name), f'#!/bin/sh\necho "{name} $*" >> "{log}"\n'
+                          + ('[ "$1 $2" = "--user is-active" ] && exit 3\n' if name == "systemctl" else "")
+                          + ('echo " 77. aux_mic_enhanced"\n' if name == "wpctl" else ""))
+            e = {"PATH": d + ":/usr/bin:/bin", "HOME": d, **env}
+            for name in ("systemctl", "wpctl", "notify-send"):
+                self.assertEqual(shutil.which(name, path=e["PATH"]), os.path.join(d, name))
+            subprocess.run([os.path.join(REPO, "bin", "aux-mic-toggle"), arg], env=e, check=True, capture_output=True, timeout=30)
+            with open(log) as f:
+                return f.read().splitlines()
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_user_click_cancels_the_pending_switch_off(self):
+        for arg in ("on", "off"):
+            self.assertIn("systemctl --user stop voice-type-mic-linger.service", self.run_toggle(arg), arg)
+
+    def test_voice_typing_itself_does_not(self):
+        for arg in ("on", "off"):
+            log = self.run_toggle(arg, AUX_MIC_FROM_VOICE_TYPE="1", AUX_MIC_QUIET="1")
+            self.assertNotIn("systemctl --user stop voice-type-mic-linger.service", log)
+            self.assertFalse([l for l in log if l.startswith("notify-send")])
+
+    def test_status_changes_nothing(self):
+        self.assertEqual(self.run_toggle("status"), ["systemctl --user is-active --quiet aux-mic-enhanced"])
+
+
+if __name__ == "__main__":
+    unittest.main()
