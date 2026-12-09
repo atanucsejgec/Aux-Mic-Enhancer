@@ -27,6 +27,13 @@ Status: `systemctl --user status voice-type-server`. Stop it now: `systemctl --u
 and shows a "Voice typing stopped" notification. Background noise, a fan or a TV doesn't keep it running: only
 text that was actually typed resets the timer.
 
+The auto-stop is **only for voice typing**. Meetings are never timed out:
+
+- If the enhanced mic was already on (for example you switched it on for a call), voice typing leaves it on when it
+  stops.
+- If voice typing switched it on, and a meeting app started using it in the meantime, it is also left on, so your
+  call doesn't lose its mic. It's switched off only when nothing else is using it.
+
 Top-bar icon while dictating: **red** = listening, **orange** = turning speech into text. Clicking the icon also
 stops dictation.
 
