@@ -4,7 +4,7 @@
 //  * Press Page Up        -> start voice typing: runs ~/.local/bin/voice-type and types every phrase
 //                            it hears into the focused window. Press Page Up again to stop.
 //                            "new line" / "new paragraph" start a new line, "scratch that" deletes the last
-//                            phrase, "enter" on its own presses the real Enter key.
+//                            phrase, "enter", "send" or "done" on its own presses the real Enter key.
 //  * Press Page Down      -> take a screenshot of the whole screen and open ~/.local/bin/screen-lens on it:
 //                            all the text on screen becomes selectable, like Google Lens. Page Down again
 //                            (or Esc) closes it. Page Down is only taken over when screen-lens is installed.
@@ -238,7 +238,7 @@ class AuxMicIndicator extends PanelMenu.Button {
         } else if (kind === 'UNDO') {
             this._undo();
         } else if (kind === 'SUBMIT') {
-            // "enter" on its own: one real Enter key press (sends the chat message, runs the command).
+            // "enter", "send" or "done" on its own: one real Enter key press (sends the chat message, runs the command).
             // Only into the window that had the focus when the word was spoken; otherwise nothing.
             const win = this._focusWindow();
             if (win && win === this._spokenWin) {

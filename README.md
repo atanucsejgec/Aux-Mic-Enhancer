@@ -81,7 +81,7 @@ It runs offline on your GPU with whisper.cpp, using the enhanced mic. See [voice
 The installer finds whisper.cpp automatically, or pass `--whisper-dir <folder>`. No whisper.cpp yet:
 `tools/setup-whisper.sh`.
 
-- Say **"new line"**, **"new paragraph"**, **"scratch that"** (deletes the last phrase) or **"enter"** (presses the
+- Say **"new line"**, **"new paragraph"**, **"scratch that"** (deletes the last phrase) or **"enter"** / **"send"** / **"done"** (press the
   Enter key) on their own, after a short pause.
 - Put names and technical terms in `~/.config/voice-type-words.txt`, one per line, and they are spelled your way.
 - The mic switches off as soon as you stop. To keep it open for a moment, so the next Page Up is ready at once, set

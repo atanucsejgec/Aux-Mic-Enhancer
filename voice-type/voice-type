@@ -8,7 +8,7 @@ whisper.cpp on the GPU and prints one line per event on stdout:
     TEXT <phrase>            type this
     KEY <enter|shift-enter> [count]     press this key ("new line", "new paragraph")
     UNDO                     delete the last thing that was typed ("scratch that")
-    SUBMIT                   press the real Enter key once ("enter")
+    SUBMIT                   press the real Enter key once ("enter", "send" or "done")
     ERROR <message>          show this to the user
 
 The GNOME extension starts it on Page Up, types every TEXT line into the focused window and
@@ -30,7 +30,7 @@ Settings come from environment variables or ~/.config/voice-type.conf (KEY=value
                          at once, e.g. 45 (default 0 = close it straight away)
     VOICE_WORDS_FILE     your own words, one per line (default ~/.config/voice-type-words.txt)
     VOICE_PROMPT     1 = give Whisper your words and the previous phrase as context (default 1)
-    VOICE_COMMANDS   1 = obey "new line", "new paragraph", "scratch that", "enter" (default 1)
+    VOICE_COMMANDS   1 = obey "new line", "new paragraph", "scratch that", "enter", "send", "done" (default 1)
     VOICE_NEED_VOICE 1 = sound without a voice in it (hiss, fan, clicks) is never sent to Whisper (default 1).
                      Set 0 if you dictate in a whisper
     VOICE_NEWLINE_KEY    key for "new line": shift-enter (default; never sends a chat message) or enter
@@ -302,7 +302,7 @@ COMMANDS = {
     "new line": "line", "newline": "line", "next line": "line",
     "new paragraph": "paragraph", "next paragraph": "paragraph",
     "scratch that": "undo",
-    "enter": "submit",          # the real Enter key: sends the chat message, runs the command line
+    "enter": "submit", "send": "submit", "done": "submit",     # the real Enter key: sends the chat message, runs the command line
 }
 
 
@@ -601,7 +601,7 @@ class Transcriber(threading.Thread):
             # Enter can send a message or run a command: only for a clearly spoken word, else do nothing
             total, longest = voice_evidence(pcm)
             clear = total >= STRICT_VOICE_MS and longest >= STRICT_RUN_MS and (word_p is None or word_p >= STRICT_WORD_P)
-            debug(f"'enter': voice {total} ms (longest {longest} ms), word confidence {word_p} "
+            debug(f"{text!r}: voice {total} ms (longest {longest} ms), word confidence {word_p} "
                   f"-> {'Enter key' if clear else 'not clear enough, nothing done'}")
             if not clear:
                 return None

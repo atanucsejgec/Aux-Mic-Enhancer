@@ -118,8 +118,11 @@ class Commands(unittest.TestCase):
         self.assertEqual(vt.command_for("Scratch that!"), "undo")
         self.assertEqual(vt.command_for("Enter."), "submit")
         self.assertEqual(vt.command_for(" ENTER "), "submit")
+        for t in ("Send.", "send", "Done!", "done"):
+            self.assertEqual(vt.command_for(t), "submit", t)
         for t in ("Enter your name", "Press the enter key", "Enter. Enter.", "enter enter", "Start a new line here",
-                  "scratch that idea", "center", "Intel."):
+                  "scratch that idea", "center", "Intel.",
+                  "Send it to them", "I am done", "Well done.", "Done, done"):
             self.assertIsNone(vt.command_for(t), t)
 
 
@@ -457,7 +460,8 @@ class Engine(unittest.TestCase):
 
     def test_spoken_commands(self):
         for hears, line in (("New line.", "KEY shift-enter 1"), ("New paragraph.", "KEY shift-enter 2"),
-                            ("Scratch that.", "UNDO"), ("Enter.", "SUBMIT")):
+                            ("Scratch that.", "UNDO"), ("Enter.", "SUBMIT"),
+                            ("Send.", "SUBMIT"), ("Done.", "SUBMIT")):
             code, out = self.run_file(self.SPOKEN, STUB_HEARS=hears)
             self.assertEqual([l for l in out if not l.startswith("STATUS")], [line], hears)
         code, out = self.run_file(self.SPOKEN, STUB_HEARS="New line.", VOICE_NEWLINE_KEY="enter")
