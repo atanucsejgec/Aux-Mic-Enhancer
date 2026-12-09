@@ -1,8 +1,29 @@
 #!/bin/bash
-# Switch the enhanced aux mic on/off.  Usage: aux-mic-toggle [on|off|status]
+# Switch the enhanced aux mic on/off.  Usage: aux-mic-toggle [on|off|status|ai-on|ai-off]
+# ai-on / ai-off: use the AI noise remover in meetings or not (needs tools/setup-noise-remover.sh)
 svc=aux-mic-enhanced
 state() { systemctl --user is-active --quiet $svc && echo on || echo off; }
 want=${1:-toggle}
+no_ai="$HOME/.config/aux-mic-no-ai"
+ai_wanted() { [ -f "$HOME/.config/systemd/user/aux-mic-ai.service" ] && [ ! -e "$no_ai" ] && [ -z "${AUX_MIC_FROM_VOICE_TYPE:-}" ]; }
+# wait for a mic to appear and make it the default:  use <node name> <tenths of a second>
+use() {
+  local id
+  for _ in $(seq "$2"); do
+    id=$(wpctl status | grep -m1 -oP "\\d+(?=\\. $1\\b)"); [ -n "$id" ] && { wpctl set-default "$id"; return; }
+    sleep 0.1
+  done
+  return 1
+}
+start_ai() { systemctl --user start aux-mic-ai 2>/dev/null && use aux_mic_ai 30; }
+case "$want" in
+  ai-off) mkdir -p "$HOME/.config"; : > "$no_ai"; systemctl --user stop aux-mic-ai 2>/dev/null
+    [ "$(state)" = on ] && use aux_mic_enhanced 30
+    echo "AI noise remover: off"; exit ;;
+  ai-on) rm -f "$no_ai"
+    [ "$(state)" = on ] && ai_wanted && start_ai
+    echo "AI noise remover: on"; exit ;;
+esac
 [ "$want" = status ] && { echo "Aux Mic Enhance: $(state)"; exit; }
 [ "$want" = toggle ] && { [ "$(state)" = on ] && want=off || want=on; }
 # Voice typing keeps the mic open for a moment after dictation and then switches it off by itself.
@@ -10,10 +31,9 @@ want=${1:-toggle}
 [ -z "${AUX_MIC_FROM_VOICE_TYPE:-}" ] && systemctl --user stop voice-type-mic-linger.service 2>/dev/null
 if [ "$want" = on ]; then
   systemctl --user start $svc
-  for _ in $(seq 50); do
-    id=$(wpctl status | grep -m1 -oP '\d+(?=\. aux_mic_enhanced)'); [ -n "$id" ] && break; sleep 0.1
-  done
-  [ -n "$id" ] && wpctl set-default "$id"
+  use aux_mic_enhanced 50
+  # in a meeting, also the AI noise remover; if that does not start, the enhanced mic simply stays the default
+  if ai_wanted; then start_ai || systemctl --user stop aux-mic-ai 2>/dev/null; fi
   msg="ON: meetings now get the cleaned-up mic"
 else
   systemctl --user stop $svc

@@ -1,0 +1,45 @@
+# Aux Mic (Noise-free) - the enhanced mic, cleaned once more by the DeepFilterNet noise remover. For meetings.
+# Started by: systemctl --user start aux-mic-ai   (aux-mic-toggle does it; voice typing does not use it)
+context.properties = { log.level = 0 }
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}
+context.modules = [
+    { name = libpipewire-module-rt args = { } flags = [ ifexists nofail ] }
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-filter-chain
+      args = {
+        node.description = "Aux Mic (Noise-free)"
+        audio.rate       = 48000
+        audio.channels   = 1
+        audio.position   = [ MONO ]
+        filter.graph = {
+          nodes = [
+            {
+              type    = ladspa
+              name    = noise_remover
+              plugin  = "@PLUGIN@"
+              label   = deep_filter_mono
+              # 100 = remove all the noise it can; about 24 keeps a little background
+              control = { "Attenuation Limit (dB)" = 100 }
+            }
+          ]
+        }
+        capture.props = {
+          node.name          = "capture.aux_mic_ai"
+          target.object      = "aux_mic_enhanced"
+          node.passive       = true
+          node.dont-fallback = true
+        }
+        playback.props = {
+          node.name        = "aux_mic_ai"
+          node.description = "Aux Mic (Noise-free)"
+          media.class      = Audio/Source
+          priority.session = 2600
+        }
+      }
+    }
+]

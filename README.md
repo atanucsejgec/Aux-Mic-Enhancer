@@ -93,6 +93,13 @@ The installer finds whisper.cpp automatically, or pass `--whisper-dir <folder>`.
 - The mic switches off as soon as you stop. To keep it open for a moment, so the next Page Up is ready at once, set
   `VOICE_MIC_LINGER_S=45` in `~/.config/voice-type.conf`.
 
+## AI noise remover for meetings (optional)
+
+`tools/setup-noise-remover.sh` adds [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) (50 MB, offline, runs on
+the CPU). When you click the mic icon, meetings then get **Aux Mic (Noise-free)**: fans, keyboard and traffic are
+removed. Other people's voices are not. Page Up voice typing doesn't use it. Switch it with `aux-mic-toggle ai-off`
+and `aux-mic-toggle ai-on`. It may use at most 500 MB of RAM; if it stops, the normal enhanced mic takes over.
+
 ## Test your mic
 
 - `tools/mic-test.html`: a browser page with a live meter, waveform and spectrum. It records each mic, plays the

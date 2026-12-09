@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Shell scripts (shellcheck)
-        run: shellcheck -S warning install.sh uninstall.sh bin/aux-mic-toggle tools/ab-test.sh tools/check.sh tools/setup-whisper.sh
+        run: shellcheck -S warning install.sh uninstall.sh bin/aux-mic-toggle tools/ab-test.sh tools/check.sh tools/setup-whisper.sh tools/setup-noise-remover.sh
       - name: Python files compile
         run: python3 -m py_compile voice-type/voice-type bin/aux-mic-jack tests/test_voice_type.py
       - name: GNOME extension syntax (node --check)
