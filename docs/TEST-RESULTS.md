@@ -23,7 +23,7 @@ Both mics produced a full-scale "pop" for 1–2 s when the input was opened. Thi
 | Speaker echo (fake meeting voice) | −37.5 dB | −48.5 dB average (mostly −60 to −80) | mostly removed; leaks for the first 1–2 s while it adapts |
 | Clipping | none | none | |
 
-## Browser test page (`tools/mic-test.html`)
+## Browser test page (`index.html`)
 
 | Recording | Voice peak | Noise | Voice vs noise | Score |
 |---|---|---|---|---|

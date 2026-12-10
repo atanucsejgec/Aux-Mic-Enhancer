@@ -9,7 +9,7 @@ apps pick, fed by the real mic through a processing chain, with a tray on/off sw
 | WebRTC echo cancel + noise suppression + auto gain | Either (a) Equalizer APO + an RNNoise VST plugin, or (b) your own app using the WebRTC audio-processing library |
 | `aux-mic-toggle` + systemd user service | A small tray app (start/stop the processing, switch the default recording device) |
 | GNOME top-bar button | Windows tray icon (one click = on/off) |
-| `tools/mic-test.html` | Works as-is in Chrome/Edge on Windows |
+| [Mic test page](https://atanu.tech/Aux-Mic-Enhancer/) (`index.html`) | Works as-is in Chrome/Edge on Windows |
 
 ## Option A: no code (quickest)
 

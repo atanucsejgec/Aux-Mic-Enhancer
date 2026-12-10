@@ -1,8 +1,28 @@
-# Aux Mic Enhancer
-
 <p align="center"><img src="docs/hero.svg" alt="One click on the top-bar mic icon cleans the microphone in a call: background noise drops from -52 dB to -77 dB. Page Up starts voice typing." width="100%"></p>
 
-One-click clean microphone for Google Meet, Microsoft Teams, Zoom and any other app on Linux.
+<div align="center">
+
+[![Checks](https://img.shields.io/github/actions/workflow/status/atanucsejgec/Aux-Mic-Enhancer/ci.yml?branch=main&style=for-the-badge&logo=github&label=Checks)](https://github.com/atanucsejgec/Aux-Mic-Enhancer/actions)
+![Linux](https://img.shields.io/badge/Linux-PipeWire-FCC624?style=for-the-badge&logo=linux&logoColor=black)
+![GNOME](https://img.shields.io/badge/GNOME-46--50-4A86CF?style=for-the-badge&logo=gnome&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.8%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)
+[![License](https://img.shields.io/badge/License-MIT-00C87A?style=for-the-badge)](LICENSE)
+
+**One-click clean microphone for Google Meet, Microsoft Teams, Zoom and any other app on Linux**
+
+<a href="https://atanu.tech/Aux-Mic-Enhancer/"><img src="docs/test-mic.svg" alt="Test your mic online" width="222"></a>
+
+[🎙️ Test Your Mic](https://atanu.tech/Aux-Mic-Enhancer/) • [🚀 Get Started](#-install) • [🐛 Report Bug](https://github.com/atanucsejgec/Aux-Mic-Enhancer/issues/new) • [💡 Request Feature](https://github.com/atanucsejgec/Aux-Mic-Enhancer/issues/new)
+
+</div>
+
+---
+
+## ✨ Features
+
+### 🎙️ Clean microphone
+
+<p align="center"><img src="docs/cleanup.svg" alt="Five WebRTC filters clean the mic: high-pass, echo cancellation, noise suppression, transient suppression and auto gain control" width="100%"></p>
 
 It takes a cheap 3.5 mm (aux) microphone and runs it through the same **WebRTC** audio processing that Chrome uses,
 then offers the result as a new microphone called **"Aux Mic (Enhanced)"**:
@@ -21,7 +41,54 @@ Measured on the original laptop: background noise dropped from **−52 dB to −
 clipping. The voice-to-noise score went from 25 dB ("noisy") to 52 dB ("good"). Details are in
 [docs/TEST-RESULTS.md](docs/TEST-RESULTS.md).
 
-## Requirements
+#### Plugging and unplugging the aux cable
+
+<p align="center"><img src="docs/jack.svg" alt="Pull the aux cable during a call and the enhanced mic switches to the built-in mic; plug it in and it switches back" width="100%"></p>
+
+This is automatic while the enhanced mic is on: with the cable in, it uses the aux mic; without it, the laptop's
+built-in mic, with the same cleanup. It switches live, even during a call or voice typing (`bin/aux-mic-jack`).
+
+### 🤖 AI noise remover for meetings (optional)
+
+`tools/setup-noise-remover.sh` adds [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) (50 MB, offline, runs on
+the CPU). When you click the mic icon, meetings then get **Aux Mic (Noise-free)**: fans, keyboard and traffic are
+removed. Other people's voices are not. Page Up voice typing doesn't use it. Switch it with `aux-mic-toggle ai-off`
+and `aux-mic-toggle ai-on`. It may use at most 500 MB of RAM; if it stops, the normal enhanced mic takes over.
+
+### ⌨️ Voice typing (Page Up)
+
+<p align="center"><img src="docs/voice.svg" alt="Press Page Up and speak: whisper.cpp on your GPU types each phrase where your cursor is" width="100%"></p>
+
+Press **Page Up** in any app, speak, and the text is typed where your cursor is. Press **Page Up** again to stop.
+It runs offline on your GPU with whisper.cpp, using the enhanced mic. See [voice-type/README.md](voice-type/README.md).
+The installer finds whisper.cpp automatically, or pass `--whisper-dir <folder>`. No whisper.cpp yet:
+`tools/setup-whisper.sh`.
+
+- Say **"new line"**, **"new paragraph"**, **"scratch that"** (deletes the last phrase) or **"enter"** / **"send"** / **"done"** (press the
+  Enter key) on their own, after a short pause.
+- Put names and technical terms in `~/.config/voice-type-words.txt`, one per line, and they are spelled your way.
+- The mic switches off as soon as you stop. To keep it open for a moment, so the next Page Up is ready at once, set
+  `VOICE_MIC_LINGER_S=45` in `~/.config/voice-type.conf`.
+
+### 🔎 Screen text (Page Down)
+
+Press **Page Down** to freeze the screen and pick any text on it, like Google Lens: drag over words, then
+press Ctrl+C. This needs the separate project [Laptop Screen Lens](https://github.com/atanucsejgec/Laptop-Screen-Lens);
+without it, Page Down stays a normal key. After installing it, log out and back in once.
+
+### 🎧 Mic test page
+
+**[Open the mic test](https://atanu.tech/Aux-Mic-Enhancer/)** in any browser, on any computer or phone: live meter, waveform and spectrum. It records
+each mic, plays the recordings back and scores them. Your voice stays in your browser; nothing is uploaded.
+
+On Linux, `tools/ab-test.sh` also records the plain and enhanced mic **at the same moment** (plus a speaker echo test)
+and prints a comparison table. Follow the beeps.
+
+---
+
+## 📲 Install
+
+### What you need
 
 - Linux with **PipeWire** + WirePlumber (default on Ubuntu 22.10+, Fedora 34+, Debian 12+, Arch, Pop!_OS, ...)
 - The PipeWire WebRTC module (`libspa-aec-webrtc.so`): included in `libspa-0.2-modules` on Debian/Ubuntu
@@ -34,7 +101,7 @@ clipping. The voice-to-noise score went from 25 dB ("noisy") to 52 dB ("good"). 
 The enhanced mic itself needs no sudo, no extra packages and no downloads: everything installs into your home
 folder.
 
-## Install
+### Steps
 
 ```bash
 git clone https://github.com/atanucsejgec/Aux-Mic-Enhancer.git aux-mic-enhance
@@ -48,7 +115,15 @@ Options: `./install.sh --list` (show mics only), `./install.sh --mic <node.name>
 
 On GNOME, **log out and back in once** after the first install to see the top-bar button.
 
-## Use
+### Uninstall
+
+```bash
+./uninstall.sh
+```
+
+---
+
+## 🚀 How to Use
 
 | How | On | Off |
 |---|---|---|
@@ -64,58 +139,44 @@ automatically. **Switch it on before joining a call.** If you switch mid-call, p
 In the meeting app: set its own noise reduction to **Low/Auto** (cleaning twice can sound robotic), and in Zoom turn
 "Original sound" off.
 
-### Plugging and unplugging the aux cable
+---
 
-<p align="center"><img src="docs/jack.svg" alt="Pull the aux cable during a call and the enhanced mic switches to the built-in mic; plug it in and it switches back" width="100%"></p>
+## 🏗️ Tech Stack
 
-This is automatic while the enhanced mic is on: with the cable in, it uses the aux mic; without it, the laptop's
-built-in mic, with the same cleanup. It switches live, even during a call or voice typing (`bin/aux-mic-jack`).
+| Technology | Purpose |
+|---|---|
+| PipeWire + WebRTC | The enhanced microphone: noise, echo and volume |
+| DeepFilterNet (optional) | AI noise remover for meetings |
+| whisper.cpp (optional) | Offline voice typing on the GPU |
+| Python | Voice typing engine, aux jack follower |
+| JavaScript (GNOME Shell) | Top-bar icon, Page Up key |
+| Bash + systemd | Installer, on/off switch, background services |
+| HTML + Web Audio | Mic test page |
 
-## Screen text (Page Down)
+---
 
-Press **Page Down** to freeze the screen and pick any text on it, like Google Lens: drag over words, then
-press Ctrl+C. It runs `~/.local/bin/screen-lens`, which is a separate project
-(`~/Desktop/Google Lens alike feature for Laptop`, install it with its `install.sh`).
-Without Screen Lens, Page Down stays a normal key. After installing it, log out and back in once.
+## 🗺️ Architecture
 
-## Voice typing (Page Up)
+```mermaid
+flowchart LR
+    A([🎤 Aux jack or built-in mic]) --> B[WebRTC filter<br/>noise, echo, auto gain]
+    S[🔊 Speakers] -.echo reference.-> B
+    B --> C([Aux Mic Enhanced])
+    C --> D[DeepFilterNet<br/>optional]
+    D --> E([Aux Mic Noise-free])
+    C --> M[Meet / Teams / Zoom]
+    E --> M
+    C --> V[Voice typing] --> W[whisper.cpp] --> T[Text at your cursor]
 
-<p align="center"><img src="docs/voice.svg" alt="Press Page Up and speak: whisper.cpp on your GPU types each phrase where your cursor is" width="100%"></p>
-
-Press **Page Up** in any app, speak, and the text is typed where your cursor is. Press **Page Up** again to stop.
-It runs offline on your GPU with whisper.cpp, using the enhanced mic. See [voice-type/README.md](voice-type/README.md).
-The installer finds whisper.cpp automatically, or pass `--whisper-dir <folder>`. No whisper.cpp yet:
-`tools/setup-whisper.sh`.
-
-- Say **"new line"**, **"new paragraph"**, **"scratch that"** (deletes the last phrase) or **"enter"** / **"send"** / **"done"** (press the
-  Enter key) on their own, after a short pause.
-- Put names and technical terms in `~/.config/voice-type-words.txt`, one per line, and they are spelled your way.
-- The mic switches off as soon as you stop. To keep it open for a moment, so the next Page Up is ready at once, set
-  `VOICE_MIC_LINGER_S=45` in `~/.config/voice-type.conf`.
-
-## AI noise remover for meetings (optional)
-
-`tools/setup-noise-remover.sh` adds [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) (50 MB, offline, runs on
-the CPU). When you click the mic icon, meetings then get **Aux Mic (Noise-free)**: fans, keyboard and traffic are
-removed. Other people's voices are not. Page Up voice typing doesn't use it. Switch it with `aux-mic-toggle ai-off`
-and `aux-mic-toggle ai-on`. It may use at most 500 MB of RAM; if it stops, the normal enhanced mic takes over.
-
-## Test your mic
-
-- `tools/mic-test.html`: a browser page with a live meter, waveform and spectrum. It records each mic, plays the
-  recordings back and scores them. Chrome only allows the mic on `https` or `localhost`, so serve it first:
-  `cd tools && python3 -m http.server 8790 --bind 127.0.0.1`, then open http://localhost:8790/mic-test.html
-- `tools/ab-test.sh`: records the plain and enhanced mic **at the same moment** (plus a speaker echo test) and
-  prints a comparison table. Follow the beeps.
-
-## How it works
-
-<p align="center"><img src="docs/cleanup.svg" alt="Five WebRTC filters clean the mic: high-pass, echo cancellation, noise suppression, transient suppression and auto gain control" width="100%"></p>
-
+    style A fill:#00D4FF,color:#000
+    style C fill:#3DDC84,color:#000
+    style E fill:#3DDC84,color:#000
+    style W fill:#7F52FF,color:#fff
 ```
-aux jack ──► [ WebRTC: echo cancel + noise suppression + auto gain + high-pass ] ──► "Aux Mic (Enhanced)" ──► Meet / Teams / Zoom
-                 ▲ echo reference = whatever your speakers play (monitor.mode)
-```
+
+---
+
+## 📁 Project Structure
 
 - `config/aux-mic-enhanced.conf.in`: a standalone PipeWire config that loads `libpipewire-module-echo-cancel`
   with `aec/libspa-aec-webrtc`. `@MIC_SOURCE@` is replaced by the installer with your mic's `node.name`.
@@ -129,6 +190,7 @@ aux jack ──► [ WebRTC: echo cancel + noise suppression + auto gain + high-
 - `bin/aux-mic-toggle.desktop`: the app-menu launcher.
 - `gnome-extension/aux-mic-enhance@local/`: the top-bar button. It watches the systemd unit over D-Bus, so the icon
   stays correct however the service is switched.
+- `index.html`: the mic test page, online at https://atanu.tech/Aux-Mic-Enhancer/
 
 ### Files it installs
 
@@ -143,7 +205,7 @@ aux jack ──► [ WebRTC: echo cancel + noise suppression + auto gain + high-
 | `voice-type/voice-type.conf.example` | `~/.config/voice-type.conf` (only if missing) |
 | `voice-type/voice-type-words.example.txt` | `~/.config/voice-type-words.txt` (only if missing) |
 
-## Modify
+### Change it
 
 Edit the files here, then run `./install.sh` again: it re-copies everything and restarts the filter if it was on.
 
@@ -154,17 +216,20 @@ Edit the files here, then run `./install.sh` again: it re-copies everything and 
   EQ and can hit full scale for about 0.5 s. Not yet compared with real speech.
 - Debug: `journalctl --user -u aux-mic-enhanced -f`, `wpctl status`, `pw-link -l`.
 
-## Uninstall
+---
 
-```bash
-./uninstall.sh
-```
+## ❓ FAQ
 
-## Windows
+**Q: The enhanced mic is not in the list.**
+It exists only while it is switched on. Click the top-bar mic icon once, then open the list again.
 
-Not supported yet. See [docs/WINDOWS.md](docs/WINDOWS.md) for the plan.
+**Q: Does it remove other people's voices?**
+No. Both filters remove noise, not speech. Keep the mic close to your mouth.
 
-## Known limitations
+**Q: Does it work on Windows?**
+Not yet. See [docs/WINDOWS.md](docs/WINDOWS.md) for the plan. The mic test page works everywhere.
+
+**Known limitations**
 
 - The echo canceller needs 1–2 s to adapt when sound starts, so a faint echo can slip through at first. Headphones
   avoid echo completely.
@@ -172,6 +237,55 @@ Not supported yet. See [docs/WINDOWS.md](docs/WINDOWS.md) for the plan.
   input volume in Settings → Sound → Input (or `alsamixer`, capture volume).
 - Some laptop jacks make a short "pop" when the mic is opened. This is hardware.
 
-## License
+---
 
-MIT. See [LICENSE](LICENSE).
+## 👨‍💻 Developer
+
+<div align="center">
+
+**Atanu Biswas**
+
+[![GitHub](https://img.shields.io/badge/GitHub-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/atanucsejgec)
+[![LinkedIn](https://img.shields.io/badge/LinkedIn-0A66C2?style=for-the-badge&logo=linkedin&logoColor=white)](https://www.linkedin.com/in/atanu-biswas-58aa0b28b/)
+
+Built with ❤️ for the Linux community
+
+</div>
+
+---
+
+## 🤝 Contributors
+
+<div align="center">
+
+[![Contributors](https://contrib.rocks/image?repo=atanucsejgec/Aux-Mic-Enhancer)](https://github.com/atanucsejgec/Aux-Mic-Enhancer/graphs/contributors)
+
+</div>
+
+---
+
+## 📄 License
+
+This project is released under the [MIT License](LICENSE).
+
+---
+
+## 🙏 Acknowledgements
+
+* [PipeWire](https://pipewire.org) and WebRTC audio processing
+* [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
+* [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet)
+
+---
+
+<div align="center">
+
+⭐ If you find this useful, please star the repository! ⭐
+
+[🎙️ Test Your Mic](https://atanu.tech/Aux-Mic-Enhancer/) • [🚀 Get Started](#-install) • [🐛 Report Bug](https://github.com/atanucsejgec/Aux-Mic-Enhancer/issues/new) • [💡 Request Feature](https://github.com/atanucsejgec/Aux-Mic-Enhancer/issues/new)
+
+</div>
+
+<p align="center">
+  <img src="https://capsule-render.vercel.app/api?type=waving&color=0:7F52FF,100:00D4FF&height=120&section=footer&animation=fadeIn" width="100%"/>
+</p>

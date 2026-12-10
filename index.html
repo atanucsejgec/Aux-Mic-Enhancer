@@ -15,7 +15,7 @@
   main { max-width: 980px; margin: 0 auto; padding: 28px 20px 60px; }
   h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: .2px; }
   .sub { color: var(--muted); margin: 0 0 22px; }
-  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin-bottom: 16px; overflow-x: auto; }
   .panel h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); margin: 0 0 12px; font-weight: 600; }
   .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
   label.inline { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 14px; }
@@ -57,7 +57,7 @@
 <body>
 <main>
   <h1>Mic Test Bench</h1>
-  <p class="sub">Pick a mic, watch the live level, record a sample and play it back. Each recording is scored so you can compare mics.</p>
+  <p class="sub">Pick a mic, watch the live level, record a sample and play it back. Each recording is scored so you can compare mics. Your voice stays in this browser: nothing is uploaded.</p>
 
   <section class="panel">
     <h2>1 · Choose microphone</h2>
@@ -72,7 +72,7 @@
       <label class="inline"><input type="checkbox" id="agc"> Auto gain</label>
     </div>
     <p class="hint">Leave the three boxes off to hear the mic <b>raw</b>, which is the fair way to compare mics. Turn them on to hear what a call app would do.
-      Both of your aux mics use the same jack, so they show up as the same device ("Stereo Microphone"). Swap the plug, type the mic's name below, and record each one.</p>
+      Two mics that share one jack show up as the same device: swap the plug, type the mic's name below, and record each one.</p>
     <div id="err" class="err"></div>
   </section>
 
