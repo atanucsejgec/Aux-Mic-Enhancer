@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Shell scripts (shellcheck)
-        run: shellcheck -S warning install.sh uninstall.sh bin/aux-mic-toggle tools/ab-test.sh tools/check.sh tools/setup-whisper.sh tools/setup-noise-remover.sh
+        run: shellcheck -S warning packaging/build-deb.sh packaging/aux-mic-enhance install.sh uninstall.sh bin/aux-mic-toggle tools/ab-test.sh tools/check.sh tools/setup-whisper.sh tools/setup-noise-remover.sh
       - name: Python files compile
         run: python3 -m py_compile voice-type/voice-type bin/aux-mic-jack tests/test_voice_type.py
       - name: GNOME extension syntax (node --check)
@@ -24,3 +24,30 @@ jobs:
         env:
           TEST_REAL_TOGGLE: "1"
         run: python3 -m unittest discover -s tests -v
+
+  # Build the .deb, then install and remove it on a clean Ubuntu
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: packaging/build-deb.sh
+      - name: Install
+        run: sudo apt-get update -q && sudo apt-get install -y ./dist/Aux-Mic-Enhancer.deb
+      - name: Everything is there and starts
+        run: |
+          for c in aux-mic-enhance aux-mic-toggle aux-mic-jack voice-type; do test -x /usr/bin/$c; done
+          aux-mic-jack --help >/dev/null
+          aux-mic-enhance --version
+          systemd-analyze verify --user /usr/lib/systemd/user/aux-mic-enhanced.service /usr/lib/systemd/user/aux-mic-jack.service
+          find /usr/lib -name libspa-aec-webrtc.so | grep -q .
+          find /usr/lib -name libpipewire-module-echo-cancel.so | grep -q .
+          sudo apt-get install -y -q desktop-file-utils && desktop-file-validate /usr/share/applications/aux-mic-enhance.desktop
+      - name: Remove
+        run: |
+          sudo apt-get remove -y aux-mic-enhance
+          ! find /usr/bin /usr/lib/systemd/user /usr/share -name '*aux-mic-enhance*' -o -name 'aux-mic-*' -o -name voice-type | grep .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: dist/Aux-Mic-Enhancer.deb

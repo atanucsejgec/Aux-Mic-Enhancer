@@ -1,0 +1,17 @@
+#!/bin/bash
+# Aux Mic Enhance from the app menu: the first time it sets itself up, after that it switches the mic on/off.
+#   aux-mic-enhance [on|off|status]   |   --setup (choose the mic again)   |   --version
+SHARE=/usr/share/aux-mic-enhance
+note() { command -v notify-send >/dev/null && notify-send -i aux-mic-enhance "Aux Mic Enhance" "$1"; echo "$1"; }
+case "${1:-}" in
+  --version) cat "$SHARE/VERSION"; exit ;;
+  --setup) exec "$SHARE/install.sh" --system ;;
+esac
+if [ ! -f "$HOME/.config/pipewire/aux-mic-enhanced.conf" ]; then
+  if ! out=$("$SHARE/install.sh" --system </dev/null 2>&1); then
+    note "Could not set up: $(tail -1 <<<"$out" | sed 's/\x1b\[[0-9;]*m//g')"
+    exit 1
+  fi
+  note "Ready. To get the top-bar button, log out and back in once."
+fi
+exec aux-mic-toggle "$@"

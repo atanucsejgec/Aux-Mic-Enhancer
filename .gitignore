@@ -1,3 +1,4 @@
 *.wav
 *.webm
 __pycache__/
+/dist/

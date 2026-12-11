@@ -10,9 +10,10 @@
 
 **One-click clean microphone for Google Meet, Microsoft Teams, Zoom and any other app on Linux**
 
+<a href="https://github.com/atanucsejgec/Aux-Mic-Enhancer/releases/latest/download/Aux-Mic-Enhancer.deb"><img src="docs/download.svg" alt="Download for Linux" width="222"></a>
 <a href="https://atanu.tech/Aux-Mic-Enhancer/"><img src="docs/test-mic.svg" alt="Test your mic online" width="222"></a>
 
-[🎙️ Test Your Mic](https://atanu.tech/Aux-Mic-Enhancer/) • [🚀 Get Started](#-install) • [🐛 Report Bug](https://github.com/atanucsejgec/Aux-Mic-Enhancer/issues/new) • [💡 Request Feature](https://github.com/atanucsejgec/Aux-Mic-Enhancer/issues/new)
+[⬇️ Download for Linux](https://github.com/atanucsejgec/Aux-Mic-Enhancer/releases/latest/download/Aux-Mic-Enhancer.deb) • [🎙️ Test Your Mic](https://atanu.tech/Aux-Mic-Enhancer/) • [🚀 Get Started](#-install) • [🐛 Report Bug](https://github.com/atanucsejgec/Aux-Mic-Enhancer/issues/new) • [💡 Request Feature](https://github.com/atanucsejgec/Aux-Mic-Enhancer/issues/new)
 
 </div>
 
@@ -98,10 +99,23 @@ and prints a comparison table. Follow the beeps.
   This is the one part that needs a download (about 550 MB for the model) and a build:
   `tools/setup-whisper.sh` does it, and asks first.
 
-The enhanced mic itself needs no sudo, no extra packages and no downloads: everything installs into your home
-folder.
+Installed from source, the enhanced mic needs no sudo, no extra packages and no downloads: everything goes into your
+home folder.
 
-### Steps
+### Ubuntu and Debian: one file
+
+1. **[Download Aux-Mic-Enhancer.deb](https://github.com/atanucsejgec/Aux-Mic-Enhancer/releases/latest/download/Aux-Mic-Enhancer.deb)**.
+2. Double-click it and press **Install**. If App Center warns that it comes from a third party, that is normal for any
+   file from outside the store: press **Install** again.
+3. Open **Aux Mic Enhance** from the app menu. The first time, it finds your mic and sets itself up. Every click
+   after that switches the clean mic on or off.
+4. On GNOME, **log out and back in once** to see the top-bar button.
+
+It picks the aux jack mic by itself. To pick another one, run `aux-mic-enhance --setup` in a terminal.
+Voice typing is optional and needs a speech model: run `/usr/share/aux-mic-enhance/tools/setup-whisper.sh`, then
+`aux-mic-enhance --setup`, then log out and in. Uninstall: `sudo apt remove aux-mic-enhance`.
+
+### Any Linux: from source
 
 ```bash
 git clone https://github.com/atanucsejgec/Aux-Mic-Enhancer.git aux-mic-enhance
@@ -118,7 +132,8 @@ On GNOME, **log out and back in once** after the first install to see the top-ba
 ### Uninstall
 
 ```bash
-./uninstall.sh
+./uninstall.sh                      # installed from source
+sudo apt remove aux-mic-enhance     # installed from the .deb
 ```
 
 ---
@@ -283,7 +298,7 @@ This project is released under the [MIT License](LICENSE).
 
 ⭐ If you find this useful, please star the repository! ⭐
 
-[🎙️ Test Your Mic](https://atanu.tech/Aux-Mic-Enhancer/) • [🚀 Get Started](#-install) • [🐛 Report Bug](https://github.com/atanucsejgec/Aux-Mic-Enhancer/issues/new) • [💡 Request Feature](https://github.com/atanucsejgec/Aux-Mic-Enhancer/issues/new)
+[⬇️ Download for Linux](https://github.com/atanucsejgec/Aux-Mic-Enhancer/releases/latest/download/Aux-Mic-Enhancer.deb) • [🎙️ Test Your Mic](https://atanu.tech/Aux-Mic-Enhancer/) • [🚀 Get Started](#-install) • [🐛 Report Bug](https://github.com/atanucsejgec/Aux-Mic-Enhancer/issues/new) • [💡 Request Feature](https://github.com/atanucsejgec/Aux-Mic-Enhancer/issues/new)
 
 </div>
 

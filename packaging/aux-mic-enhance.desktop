@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=Aux Mic Enhance
+Comment=Switch noise suppression, echo cancellation and auto gain for the microphone on or off
+Exec=aux-mic-enhance
+Icon=aux-mic-enhance
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=microphone;noise;meeting;voice;
+Actions=On;Off;
+
+[Desktop Action On]
+Name=Turn on
+Exec=aux-mic-enhance on
+
+[Desktop Action Off]
+Name=Turn off
+Exec=aux-mic-enhance off

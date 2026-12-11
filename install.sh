@@ -6,6 +6,7 @@
 #   ./install.sh --list          only list the microphones it can see
 #   ./install.sh --eq            use the experimental voice-EQ version (config/experimental)
 #   ./install.sh --whisper-dir D  folder with whisper.cpp (bin/whisper-cli + models/) for Page Up voice typing
+#   ./install.sh --system        used by the .deb package: only your own settings (the programs are in /usr already)
 #   ./install.sh --check         change nothing: report what is missing or out of date (tools/check.sh)
 #
 # Re-run it any time after you change files in this folder: it copies them again.
@@ -23,15 +24,16 @@ say()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!! \033[0m %s\n' "$*"; }
 die()  { printf '\033[1;31mxx \033[0m %s\n' "$*"; exit 1; }
 
-MIC=""; LIST=0; WHISPER_DIR="${WHISPER_DIR:-}"; TEMPLATE="$HERE/config/aux-mic-enhanced.conf.in"
+MIC=""; LIST=0; SYSTEM=0; WHISPER_DIR="${WHISPER_DIR:-}"; TEMPLATE="$HERE/config/aux-mic-enhanced.conf.in"
 while [ $# -gt 0 ]; do
   case "$1" in
     --mic) [ $# -ge 2 ] || die "--mic needs a name (see ./install.sh --list)"; MIC="$2"; shift 2 ;;
     --list) LIST=1; shift ;;
+    --system) SYSTEM=1; shift ;;
     --whisper-dir) [ $# -ge 2 ] || die "--whisper-dir needs a folder"; WHISPER_DIR="$2"; shift 2 ;;
     --eq) TEMPLATE="$HERE/config/experimental/aux-mic-enhanced-eq.conf.in"; shift ;;
     --check) exec "$HERE/tools/check.sh" ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
@@ -87,8 +89,10 @@ if systemctl --user is-active --quiet voice-type-mic-linger; then
   systemctl --user stop voice-type-mic-linger aux-mic-enhanced
 fi
 was_on=0; systemctl --user is-active --quiet aux-mic-enhanced && was_on=1 && systemctl --user stop aux-mic-enhanced
-mkdir -p "$CFG" "$UNIT_DIR" "$BIN" "$APPS"
+mkdir -p "$CFG"
 sed "s|@MIC_SOURCE@|$MIC|g" "$TEMPLATE" > "$CFG/aux-mic-enhanced.conf"
+if [ $SYSTEM = 0 ]; then
+mkdir -p "$UNIT_DIR" "$BIN" "$APPS"
 install -m 644 "$HERE/systemd/aux-mic-enhanced.service" "$HERE/systemd/aux-mic-jack.service" "$UNIT_DIR/"
 install -m 755 "$HERE/bin/aux-mic-toggle" "$HERE/bin/aux-mic-jack" "$BIN/"
 install -m 644 "$HERE/bin/aux-mic-toggle.desktop" "$APPS/"
@@ -98,6 +102,7 @@ case ":$PATH:" in *":$BIN:"*) ;; *) warn "$BIN is not in your PATH; run it as $B
 
 # ---- voice typing (Page Up) ----------------------------------------------
 install -m 755 "$HERE/voice-type/voice-type" "$BIN/"
+fi
 VT_CONF="$HOME/.config/voice-type.conf"
 if [ -z "$WHISPER_DIR" ] && [ -f "$VT_CONF" ]; then
   WHISPER_DIR=$(grep -oP '^WHISPER_DIR=\K.*' "$VT_CONF" | tr -d '"' || true)
@@ -145,8 +150,10 @@ fi
 
 # ---- 4. GNOME top-bar button (only on GNOME) -------------------------------
 if command -v gnome-shell >/dev/null && [[ "${XDG_CURRENT_DESKTOP:-}" == *GNOME* ]]; then
-  mkdir -p "$EXT_DIR"
-  install -m 644 "$HERE/gnome-extension/$EXT_UUID/"* "$EXT_DIR/"
+  if [ $SYSTEM = 0 ]; then
+    mkdir -p "$EXT_DIR"
+    install -m 644 "$HERE/gnome-extension/$EXT_UUID/"* "$EXT_DIR/"
+  fi
   cur=$(gsettings get org.gnome.shell enabled-extensions)
   if [[ "$cur" != *"$EXT_UUID"* ]]; then
     if [[ "$cur" == "@as []" || "$cur" == "[]" ]]; then new="['$EXT_UUID']"; else new="${cur%]}, '$EXT_UUID']"; fi
@@ -159,6 +166,7 @@ else
   warn "Not GNOME: skipped the top-bar button. Use the app-menu launcher or 'aux-mic-toggle'."
 fi
 
-[ $was_on = 1 ] && "$BIN/aux-mic-toggle" on >/dev/null
+[ $SYSTEM = 1 ] && BIN=/usr/bin
+if [ $was_on = 1 ]; then "$BIN/aux-mic-toggle" on >/dev/null; fi
 say "Done. Switch on with the top-bar mic icon, the 'Aux Mic Enhance' launcher, or: aux-mic-toggle on"
 say "Check the installation any time with: ./install.sh --check"

@@ -27,8 +27,14 @@ Gio._promisify(Shell.Screenshot.prototype, 'screenshot');
 
 const UNIT_NAME = 'aux-mic-enhanced.service';
 const HOME_BIN = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin']);
-const TOGGLE = GLib.build_filenamev([HOME_BIN, 'aux-mic-toggle']);
-const VOICE_TYPE = GLib.build_filenamev([HOME_BIN, 'voice-type']);
+// installed by install.sh (~/.local/bin) or by the .deb package (/usr/bin)
+const program = name => {
+    const own = GLib.build_filenamev([HOME_BIN, name]);
+    return GLib.file_test(own, GLib.FileTest.IS_EXECUTABLE) ? own : `/usr/bin/${name}`;
+};
+const TOGGLE = program('aux-mic-toggle');
+const VOICE_TYPE = program('voice-type');
+const VOICE_CONF = GLib.build_filenamev([GLib.get_user_config_dir(), 'voice-type.conf']);
 const SCREEN_LENS = GLib.build_filenamev([HOME_BIN, 'screen-lens']);
 const HOTKEY = 'Page_Up';
 const LENS_HOTKEY = 'Page_Down';
@@ -84,7 +90,10 @@ class AuxMicIndicator extends PanelMenu.Button {
     // ---------- Page Up / Page Down ----------
     _grabHotkey() {
         this._actions = new Map();   // action id -> handler
-        const keys = [[HOTKEY, () => this._toggleDictation()]];
+        // Voice typing not set up (no Whisper): its key stays a normal key
+        const keys = [];
+        if (GLib.file_test(VOICE_CONF, GLib.FileTest.EXISTS))
+            keys.push([HOTKEY, () => this._toggleDictation()]);
         // Without Screen Lens, Page Down stays a normal key (install it, then log out and in once)
         if (GLib.file_test(SCREEN_LENS, GLib.FileTest.IS_EXECUTABLE))
             keys.push([LENS_HOTKEY, () => this._toggleLens()]);
