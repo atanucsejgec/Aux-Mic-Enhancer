@@ -8,6 +8,7 @@ whisper.cpp on the GPU and prints one line per event on stdout:
     TEXT <phrase>            type this
     KEY <enter|shift-enter> [count]     press this key ("new line", "new paragraph")
     UNDO                     delete the last thing that was typed ("scratch that")
+    CLEAR <count|all>        delete the last words, or everything that was typed ("clear", "clear two", "clear all")
     SUBMIT                   press the real Enter key once ("enter", "send" or "done")
     ERROR <message>          show this to the user
 
@@ -23,14 +24,14 @@ Settings come from environment variables or ~/.config/voice-type.conf (KEY=value
     VOICE_LANG       language code   (default en; "auto" to detect)
     VOICE_SOURCE     PipeWire source (default aux_mic_enhanced, falls back to the default mic)
     VOICE_PAUSE_MS   pause that ends a phrase (default 700)
-    VOICE_MIN_PEAK_DB    a phrase must get at least this loud, else it is noise (default -30)
+    VOICE_MIN_PEAK_DB    a phrase must get at least this loud, else it is noise (default -45)
     VOICE_MIN_SPEECH_MS  a phrase needs this much voiced sound (default 300)
     VOICE_IDLE_STOP_S    stop by itself after this many seconds without typed text (default 60, 0 = never)
     VOICE_MIC_LINGER_S   keep the mic open this long after dictation, so the next Page Up is ready
                          at once, e.g. 45 (default 0 = close it straight away)
     VOICE_WORDS_FILE     your own words, one per line (default ~/.config/voice-type-words.txt)
     VOICE_PROMPT     1 = give Whisper your words and the previous phrase as context (default 1)
-    VOICE_COMMANDS   1 = obey "new line", "new paragraph", "scratch that", "enter", "send", "done" (default 1)
+    VOICE_COMMANDS   1 = obey "new line", "new paragraph", "scratch that", "clear", "enter", "send", "done" (default 1)
     VOICE_NEED_VOICE 1 = sound without a voice in it (hiss, fan, clicks) is never sent to Whisper (default 1).
                      Set 0 if you dictate in a whisper
     VOICE_NEWLINE_KEY    key for "new line": shift-enter (default; never sends a chat message) or enter
@@ -306,8 +307,46 @@ COMMANDS = {
 }
 
 
+# "clear" = delete the last word, "clear two" = the last two (Whisper also writes "to", "too", "for"), "clear all"
+COUNTS = {"one": 1, "two": 2, "to": 2, "too": 2, "three": 3, "four": 4, "for": 4, "five": 5, "six": 6, "seven": 7,
+          "eight": 8, "nine": 9, "ten": 10}
+CLEAR_MAX = 50
+
+
+def clear_count(text):
+    """How many words a spoken "clear ..." takes back, as text: "1", "2", ..., "all". None = not a clear command."""
+    words = normalise(text)
+    if words and set(words) == {"clear"}:                # "clear, clear" = two words
+        return str(len(words))
+    m = re.fullmatch(r"clear (?:(all|everything)(?: the| my)?(?: text| words)?"
+                     r"|(?:the )?(?:last )?(?:(\w+) )?words?|(?:the )?(?:last )?(\w+))", " ".join(words))
+    if not m:
+        return None
+    if m[1]:
+        return "all"
+    word = m[2] or m[3]
+    if word in (None, "last"):
+        return "1"
+    n = int(word) if re.fullmatch(r"[0-9]{1,3}", word) else COUNTS.get(word, 0)
+    return str(n) if 1 <= n <= CLEAR_MAX else None
+
+
+def clear_history(history, count):
+    """The phrases that are left after "clear": the hint for Whisper must not contain deleted words."""
+    left = [] if count == "all" else list(history)
+    for _ in range(0 if count == "all" else int(count)):
+        while left and not left[-1].split():             # a new line
+            left.pop()
+        if left:
+            left[-1] = " ".join(left[-1].split()[:-1])
+            if not left[-1]:
+                left.pop()
+    return left
+
+
 def command_for(text):
-    return COMMANDS.get(" ".join(normalise(text)))
+    count = clear_count(text)
+    return f"clear {count}" if count else COMMANDS.get(" ".join(normalise(text)))
 
 
 PLAIN = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "–": "-", "—": "-",
@@ -577,7 +616,7 @@ class Transcriber(threading.Thread):
         return None
 
     def hear(self, path, pcm):
-        """Transcribe one phrase and decide: ('text', str) | ('line' | 'paragraph' | 'undo' | 'submit', None) | None."""
+        """Transcribe one phrase and decide: ('text', str) | ('line' | 'paragraph' | 'undo' | 'submit' | 'clear N', None) | None."""
         if self.need_voice and voice_evidence(pcm, ANY_VOICE_MS)[0] < ANY_VOICE_MS:
             debug("no voice in this sound (hiss, fan, clicks...) -> dropped")
             return None
@@ -631,6 +670,10 @@ class Transcriber(threading.Thread):
                     elif kind == "submit":
                         say("SUBMIT")
                         self.history.clear()             # sent: nothing left to scratch or to continue from
+                    elif kind.startswith("clear "):
+                        count = kind.split()[1]
+                        say("CLEAR", count)
+                        self.history = clear_history(self.history, count)
                     elif kind == "undo":
                         say("UNDO")
                         if self.history:
@@ -665,7 +708,7 @@ class Segmenter:
     """Cuts the stream of 30 ms frames into phrases at the pauses. feed() returns events:
     ('ready',) once the mic is open and any switch-on pop is over, ('phrase', pcm, seconds) per phrase."""
 
-    def __init__(self, pause_ms=700, min_speech_ms=300, min_peak_db=-30.0):
+    def __init__(self, pause_ms=700, min_speech_ms=300, min_peak_db=-45.0):
         self.pause_frames = max(5, int(pause_ms) // 30)
         self.min_speech = int(min_speech_ms) // 30
         self.min_peak = float(min_peak_db)               # loudest 30 ms of a real phrase must reach this
@@ -893,7 +936,7 @@ def main():
                 rec.terminate()
 
         seg = Segmenter(number(cfg, "VOICE_PAUSE_MS", 700), number(cfg, "VOICE_MIN_SPEECH_MS", 300),
-                        number(cfg, "VOICE_MIN_PEAK_DB", -30))
+                        number(cfg, "VOICE_MIN_PEAK_DB", -45))
         # Auto-stop: no real speech for VOICE_IDLE_STOP_S seconds (default 60, 0 = never) ends dictation.
         last_voice, seen_typed = 0, 0                    # frame number when text was last typed
         buf, first = b"", True

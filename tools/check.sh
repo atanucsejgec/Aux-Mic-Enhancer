@@ -63,6 +63,7 @@ if command -v gnome-shell >/dev/null; then
   else warn "GNOME Shell $VER is not in the extension's list (add it to metadata.json and try)"; fi
   EXT="$HOME/.local/share/gnome-shell/extensions/$EXT_UUID"
   same "$HERE/gnome-extension/$EXT_UUID/extension.js" "$EXT/extension.js"
+  same "$HERE/gnome-extension/$EXT_UUID/takeback.js" "$EXT/takeback.js"
   if [ -e "$EXT/extension.js" ] && ! cmp -s "$HERE/gnome-extension/$EXT_UUID/extension.js" "$EXT/extension.js"; then
     warn "after updating the extension, log out and back in once"
   fi

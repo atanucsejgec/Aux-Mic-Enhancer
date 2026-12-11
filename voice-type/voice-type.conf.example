@@ -14,8 +14,8 @@ VOICE_PAUSE_MS=700
 # Mic to listen on (default: the enhanced aux mic, switched on automatically)
 #VOICE_SOURCE=aux_mic_enhanced
 # Noise filter: a phrase must get at least this loud (dB), and contain this much voiced sound (ms).
-# If quiet speech gets ignored, lower VOICE_MIN_PEAK_DB (e.g. -38). If noise still turns into words, raise it.
-#VOICE_MIN_PEAK_DB=-30
+# If quiet speech gets ignored, lower VOICE_MIN_PEAK_DB (e.g. -48). If noise still turns into words, raise it.
+#VOICE_MIN_PEAK_DB=-45
 #VOICE_MIN_SPEECH_MS=300
 # Fast mode: keep the model loaded in whisper-server (needs WHISPER_DIR/bin/whisper-server)
 #VOICE_SERVER=1

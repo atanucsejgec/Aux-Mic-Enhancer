@@ -4,7 +4,7 @@
 //  * Press Page Up        -> start voice typing: runs ~/.local/bin/voice-type and types every phrase
 //                            it hears into the focused window. Press Page Up again to stop.
 //                            "new line" / "new paragraph" start a new line, "scratch that" deletes the last
-//                            phrase, "enter", "send" or "done" on its own presses the real Enter key.
+//                            phrase, "clear" the last word ("clear two", "clear all"), "enter", "send" or "done" on its own presses the real Enter key.
 //  * Press Page Down      -> take a screenshot of the whole screen and open ~/.local/bin/screen-lens on it:
 //                            all the text on screen becomes selectable, like Google Lens. Page Down again
 //                            (or Esc) closes it. Page Down is only taken over when screen-lens is installed.
@@ -21,6 +21,7 @@ import Shell from 'gi://Shell';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import {takeBack} from './takeback.js';
 
 Gio._promisify(Shell.Screenshot.prototype, 'screenshot');
 
@@ -34,7 +35,9 @@ const LENS_HOTKEY = 'Page_Down';
 const READY_FLASH_MS = 2000;
 const PILL = 'border-radius: 12px; padding: 2px 7px;';
 const EARLY_STOP_MS = 3000;   // longest wait for the engine's first line before a stop is sent anyway
-const UNDO_DEPTH = 50;        // how many typed phrases "scratch that" can take back, one at a time
+const UNDO_DEPTH = 500;       // how many typed phrases "scratch that" and "clear all" can take back
+const ERASE_KEYS = 25;        // Backspaces sent at once when deleting a long text...
+const ERASE_PAUSE_MS = 20;    // ...and the pause between two such bursts, so that apps can keep up
 
 const Indicator = GObject.registerClass(
 class AuxMicIndicator extends PanelMenu.Button {
@@ -49,7 +52,9 @@ class AuxMicIndicator extends PanelMenu.Button {
         this._dictation = null;      // {proc, stdout, cancel, alive, stopWanted, stopTimer}
         this._dictState = null;      // 'busy' (wait) | 'listening' (speak now)
         this._needSpace = false;     // put a space before the next phrase
-        this._typed = [];            // what voice typing typed, newest last: {win, n, needSpace}
+        this._typed = [];            // what voice typing typed, newest last: {win, text, needSpace}
+        this._eraseId = 0;           // timer while a long text is being deleted
+        this._waiting = [];          // engine lines that came in meanwhile
         this._spokenWin = null;      // window that had the focus when the current phrase was finished
         this._destroyed = false;
         this._lens = null;           // running screen-lens process
@@ -68,7 +73,10 @@ class AuxMicIndicator extends PanelMenu.Button {
             'PropertiesChanged', '/org/freedesktop/systemd1/unit/aux_2dmic_2denhanced_2eservice', null,
             Gio.DBusSignalFlags.NONE, () => this._refresh());
         // "scratch that" may only delete our own text: forget it as soon as another window gets the focus
-        this._focusId = global.display.connect('notify::focus-window', () => { this._typed = []; });
+        this._focusId = global.display.connect('notify::focus-window', () => {
+            this._typed = [];
+            this._endErase();        // never press Backspace in another window
+        });
         this._refresh();
         this._grabHotkey();
     }
@@ -218,12 +226,13 @@ class AuxMicIndicator extends PanelMenu.Button {
     }
 
     _onEngineLine(line) {
+        if (this._eraseId) { this._waiting.push(line); return; }   // type on only when the deleting is done
         const sp = line.indexOf(' ');
         const kind = sp < 0 ? line : line.slice(0, sp);
         const msg = sp < 0 ? '' : line.slice(sp + 1);
         if (kind === 'TEXT' && msg) {
             const text = (this._needSpace ? ' ' : '') + msg;
-            this._remember([...text].length);
+            this._remember(text);
             this._typeText(text);
             this._needSpace = true;
         } else if (kind === 'KEY') {
@@ -231,12 +240,14 @@ class AuxMicIndicator extends PanelMenu.Button {
             const [key, count] = msg.split(' ');
             const n = Math.min(Math.max(parseInt(count) || 1, 1), 4);
             if (key === 'enter' || key === 'shift-enter') {
-                this._remember(n);
+                this._remember('\n'.repeat(n));
                 this._press(Clutter.KEY_Return, n, key === 'shift-enter');
                 this._needSpace = false;
             }
         } else if (kind === 'UNDO') {
             this._undo();
+        } else if (kind === 'CLEAR') {
+            this._clearWords(msg === 'all' ? 'all' : Math.max(parseInt(msg) || 1, 1));
         } else if (kind === 'SUBMIT') {
             // "enter", "send" or "done" on its own: one real Enter key press (sends the chat message, runs the command).
             // Only into the window that had the focus when the word was spoken; otherwise nothing.
@@ -281,8 +292,8 @@ class AuxMicIndicator extends PanelMenu.Button {
         return global.display.focus_window;
     }
 
-    _remember(n) {
-        this._typed.push({win: this._focusWindow(), n, needSpace: this._needSpace});
+    _remember(text) {
+        this._typed.push({win: this._focusWindow(), text, needSpace: this._needSpace});
         if (this._typed.length > UNDO_DEPTH) this._typed.shift();
     }
 
@@ -292,8 +303,47 @@ class AuxMicIndicator extends PanelMenu.Button {
         const last = this._typed.pop();
         if (!last) return;
         if (!last.win || last.win !== this._focusWindow()) { this._typed = []; return; }
-        this._press(Clutter.KEY_BackSpace, last.n, false);
         this._needSpace = last.needSpace;
+        this._erase([...last.text].length);
+    }
+
+    _clearWords(count) {
+        // "clear", "clear two", "clear all": delete the last words voice typing typed into this window.
+        const {chars, rest, needSpace} = takeBack(this._typed, this._focusWindow(), count);
+        if (!chars) return;
+        this._typed = rest;
+        this._needSpace = needSpace;
+        this._erase(chars);
+    }
+
+    _erase(chars) {
+        const burst = () => {
+            const n = Math.min(chars, ERASE_KEYS);
+            this._press(Clutter.KEY_BackSpace, n, false);
+            chars -= n;
+        };
+        burst();
+        if (!chars) return;
+        this._eraseId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ERASE_PAUSE_MS, () => {
+            burst();
+            if (chars) return GLib.SOURCE_CONTINUE;
+            this._eraseId = 0;
+            this._flushWaiting();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _flushWaiting() {
+        const lines = this._waiting;
+        this._waiting = [];
+        for (const line of lines) this._onEngineLine(line);   // another long delete makes the rest wait again
+    }
+
+    _endErase() {
+        if (!this._eraseId) return;
+        GLib.source_remove(this._eraseId);
+        this._eraseId = 0;
+        this._flushWaiting();
     }
 
     _keyboard() {
@@ -387,6 +437,8 @@ class AuxMicIndicator extends PanelMenu.Button {
 
     destroy() {
         this._destroyed = true;
+        this._waiting = [];
+        this._endErase();
         this._endFlash();
         this._releaseHotkey();
         if (this._focusId) global.display.disconnect(this._focusId);

@@ -64,7 +64,7 @@ It runs offline on your GPU with whisper.cpp, using the enhanced mic. See [voice
 The installer finds whisper.cpp automatically, or pass `--whisper-dir <folder>`. No whisper.cpp yet:
 `tools/setup-whisper.sh`.
 
-- Say **"new line"**, **"new paragraph"**, **"scratch that"** (deletes the last phrase) or **"enter"** / **"send"** / **"done"** (press the
+- Say **"new line"**, **"new paragraph"**, **"scratch that"** (deletes the last phrase), **"clear"** / **"clear two"** / **"clear all"** (deletes words) or **"enter"** / **"send"** / **"done"** (press the
   Enter key) on their own, after a short pause.
 - Put names and technical terms in `~/.config/voice-type-words.txt`, one per line, and they are spelled your way.
 - The mic switches off as soon as you stop. To keep it open for a moment, so the next Page Up is ready at once, set
@@ -234,7 +234,8 @@ Not yet. See [docs/WINDOWS.md](docs/WINDOWS.md) for the plan. The mic test page 
 - The echo canceller needs 1–2 s to adapt when sound starts, so a faint echo can slip through at first. Headphones
   avoid echo completely.
 - Auto gain cannot repair a signal that is already clipped at the sound card. If a hot mic distorts, lower the
-  input volume in Settings → Sound → Input (or `alsamixer`, capture volume).
+  input volume in Settings → Sound → Input (or `alsamixer`, capture volume). At 100% Ubuntu can turn the mic boost and
+  the capture gain both to maximum; then voice typing mishears words. About 30% is a good start.
 - Some laptop jacks make a short "pop" when the mic is opened. This is hardware.
 
 ---

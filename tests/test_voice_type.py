@@ -125,6 +125,66 @@ class Commands(unittest.TestCase):
                   "Send it to them", "I am done", "Well done.", "Done, done"):
             self.assertIsNone(vt.command_for(t), t)
 
+    def test_clear(self):
+        for t, want in (("Clear.", "1"), ("clear one", "1"), ("Clear two.", "2"), ("Clear 2", "2"), ("Clear to.", "2"),
+                        ("Clear, too.", "2"), ("Clear three", "3"), ("Clear 3 words.", "3"), ("clear four", "4"),
+                        ("Clear for.", "4"), ("Clear the last two words.", "2"), ("clear last word", "1"),
+                        ("Clear, clear.", "2"), ("Clear 10.", "10"),
+                        ("Clear all.", "all"), ("clear everything", "all"), ("Clear all the text.", "all")):
+            self.assertEqual(vt.command_for(t), "clear " + want, t)
+        for t in ("Clear the table", "It is clear.", "Clear all the data", "all clear", "Clear 0", "Clear 999",
+                  "Nuclear", "clear skies", "Clear two of them"):
+            self.assertIsNone(vt.command_for(t), t)
+
+    def test_history_after_clear(self):
+        self.assertEqual(vt.clear_history(["Hello there.", "How are you?"], "1"), ["Hello there.", "How are"])
+        self.assertEqual(vt.clear_history(["Hello there.", "How are you?"], "4"), ["Hello"])
+        self.assertEqual(vt.clear_history(["Hello there."], "9"), [])
+        self.assertEqual(vt.clear_history(["Hello there.", "a"], "all"), [])
+
+
+@unittest.skipUnless(shutil.which("gjs") or shutil.which("node"), "needs gjs or node")
+class TakeBack(unittest.TestCase):
+    """takeback.js: which characters the extension deletes for "clear"."""
+    def take(self, entries, count, win="w"):
+        with open(os.path.join(REPO, "gnome-extension", "aux-mic-enhance@local", "takeback.js")) as f:
+            js = f.read().replace("export function", "function")
+        show = "console.log" if shutil.which("node") else "print"
+        js += f"\n{show}(JSON.stringify(takeBack({json.dumps(entries)}, {json.dumps(win)}, {json.dumps(count)})));"
+        cmd = ["node", "-e", js] if shutil.which("node") else ["gjs", "-c", js]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        return r["chars"], "".join(e["text"] for e in r["rest"]), r["needSpace"]
+
+    @staticmethod
+    def e(text, space=True, win="w"):
+        return {"win": win, "text": text, "needSpace": space}
+
+    def test_words(self):
+        two = [self.e("Hello there.", False), self.e(" How are you?")]
+        self.assertEqual(self.take(two, 1), (5, "Hello there. How are", True))
+        self.assertEqual(self.take(two, 2), (9, "Hello there. How", True))
+        self.assertEqual(self.take(two, 3), (13, "Hello there.", True))
+        self.assertEqual(self.take(two, 4), (20, "Hello", True))
+        self.assertEqual(self.take(two, 99), (25, "", False))
+        self.assertEqual(self.take(two, "all"), (25, "", False))
+
+    def test_new_lines(self):
+        t = [self.e("One", False), self.e("\n"), self.e("two", False)]
+        self.assertEqual(self.take(t, 1), (3, "One\n", False))
+        self.assertEqual(self.take(t, 2), (7, "", False))
+        self.assertEqual(self.take(t[:2], 1), (4, "", False))
+        self.assertEqual(self.take(t, "all"), (7, "", False))
+
+    def test_only_this_window_and_our_own_text(self):
+        t = [self.e("secret", False, "other"), self.e("mine", False)]
+        self.assertEqual(self.take(t, "all"), (4, "secret", False))
+        self.assertEqual(self.take(t, 5), (4, "secret", False))
+        self.assertEqual(self.take(t, 1, "third")[0], 0)
+        self.assertEqual(self.take([], 1)[0], 0)
+        self.assertEqual(self.take([self.e("hi \U0001F600", False)], 1), (2, "hi", True))
+
 
 class Hint(unittest.TestCase):
     def test_words_file(self):
@@ -249,6 +309,11 @@ class Cutting(unittest.TestCase):
     def test_quiet_sound_is_ignored(self):
         seg, ev = self.run_seg(silence(600) + voice(900, level=120) + silence(1200))
         self.assertEqual([e[0] for e in ev], ["ready"])
+
+    def test_quiet_speech_is_kept(self):
+        # the enhanced mic can give speech at only -38 to -43 dB; it must not be thrown away as noise
+        seg, events = self.run_seg(silence(600) + voice(1500, level=600) + silence(1300))
+        self.assertEqual([e[0] for e in events].count("phrase"), 1)
 
     def test_switch_on_pop(self):
         seg, ev = self.run_seg(hum(400, level=20000) + silence(500) + voice(800) + silence(1000))
@@ -461,6 +526,7 @@ class Engine(unittest.TestCase):
     def test_spoken_commands(self):
         for hears, line in (("New line.", "KEY shift-enter 1"), ("New paragraph.", "KEY shift-enter 2"),
                             ("Scratch that.", "UNDO"), ("Enter.", "SUBMIT"),
+                            ("Clear.", "CLEAR 1"), ("Clear two.", "CLEAR 2"), ("Clear all.", "CLEAR all"),
                             ("Send.", "SUBMIT"), ("Done.", "SUBMIT")):
             code, out = self.run_file(self.SPOKEN, STUB_HEARS=hears)
             self.assertEqual([l for l in out if not l.startswith("STATUS")], [line], hears)
