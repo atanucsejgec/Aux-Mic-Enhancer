@@ -62,12 +62,14 @@ words ("press the enter key" types exactly that).
 | "new paragraph" | two new lines |
 | "scratch that" | deletes the last phrase voice typing typed (say it again for the one before). It never deletes anything if you clicked into another window since |
 | "clear" | deletes the last word. "clear two", "clear three" ... (up to 50) deletes that many words |
+| "copy" | copies the text you selected (also "copy that"), like Ctrl+C. It also works in a terminal, and never stops the running program there |
+| "paste" | types the text you copied last (also "paste that"). Copied pictures or files: nothing. "scratch that" takes it back |
 | "clear all" | deletes everything voice typing typed into this window since you started it. Text you typed yourself stays. After "enter", or a click into another window, there is nothing left to clear |
 | "enter", "send" or "done" | presses the real Enter key once: sends the chat message, submits the form, runs the command in a terminal |
 
 - "enter" ("send" and "done" work the same) is deliberately strict, because it can send something: the word must be clearly spoken (not a click or
   a breath that Whisper guessed as "enter"), "enter, enter" does nothing special, and the window that had the focus
-  when you said it must still have the focus. After "enter", "scratch that" deletes nothing.
+  when you said it must still have the focus. After "enter", "scratch that" deletes nothing. "paste" is not strict, like "clear": it sends nothing, and "scratch that" takes it back.
 - "clear" and "scratch that" press Backspace, so keep the cursor at the end of the dictated text.
 - Where "new line" **does** still send or run: terminals (Shift+Enter is the same as Enter there) and the few apps
   that send on Shift+Enter. In a search box or a one-line form field Shift+Enter may submit or do nothing.
@@ -120,7 +122,7 @@ Try the engine alone in a terminal: `voice-type` (speak, then press Ctrl+C). Tes
 | `VOICE_MIC_LINGER_S` | `0` | keep the mic open this many seconds after dictation; `0` = close at once |
 | `VOICE_WORDS_FILE` | `~/.config/voice-type-words.txt` | your own words, one per line |
 | `VOICE_PROMPT` | `1` | give Whisper your words and the previous phrase as a hint |
-| `VOICE_COMMANDS` | `1` | spoken commands ("new line", "new paragraph", "scratch that", "clear", "enter", "send", "done") |
+| `VOICE_COMMANDS` | `1` | spoken commands ("new line", "new paragraph", "scratch that", "clear", "copy", "paste", "enter", "send", "done") |
 | `VOICE_NEWLINE_KEY` | `shift-enter` | key for "new line": `shift-enter` or `enter` |
 | `VOICE_NEED_VOICE` | `1` | sound without a voice in it never reaches Whisper; `0` if you dictate in a whisper |
 

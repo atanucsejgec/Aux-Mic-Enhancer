@@ -44,6 +44,7 @@ const EARLY_STOP_MS = 3000;   // longest wait for the engine's first line before
 const UNDO_DEPTH = 500;       // how many typed phrases "scratch that" and "clear all" can take back
 const ERASE_KEYS = 25;        // Backspaces sent at once when deleting a long text...
 const ERASE_PAUSE_MS = 20;    // ...and the pause between two such bursts, so that apps can keep up
+const PASTE_MAX = 20000;      // "paste" types at most this many characters of the copied text
 
 const Indicator = GObject.registerClass(
 class AuxMicIndicator extends PanelMenu.Button {
@@ -60,6 +61,7 @@ class AuxMicIndicator extends PanelMenu.Button {
         this._needSpace = false;     // put a space before the next phrase
         this._typed = [];            // what voice typing typed, newest last: {win, text, needSpace}
         this._eraseId = 0;           // timer while a long text is being deleted
+        this._clipBusy = false;      // the clipboard is being read or set for "copy" / "paste"
         this._waiting = [];          // engine lines that came in meanwhile
         this._spokenWin = null;      // window that had the focus when the current phrase was finished
         this._destroyed = false;
@@ -235,7 +237,7 @@ class AuxMicIndicator extends PanelMenu.Button {
     }
 
     _onEngineLine(line) {
-        if (this._eraseId) { this._waiting.push(line); return; }   // type on only when the deleting is done
+        if (this._eraseId || this._clipBusy) { this._waiting.push(line); return; }   // keep the order of what is typed
         const sp = line.indexOf(' ');
         const kind = sp < 0 ? line : line.slice(0, sp);
         const msg = sp < 0 ? '' : line.slice(sp + 1);
@@ -266,6 +268,10 @@ class AuxMicIndicator extends PanelMenu.Button {
                 this._typed = [];        // it is sent: "scratch that" has nothing to take back
                 this._needSpace = false;
             }
+        } else if (kind === 'COPY') {
+            this._copy();
+        } else if (kind === 'PASTE') {
+            this._paste();
         } else if (kind === 'STATUS' && msg === 'transcribing') {
             // a phrase was just finished (the engine keeps listening meanwhile): remember where it was said
             this._spokenWin = this._focusWindow();
@@ -323,6 +329,48 @@ class AuxMicIndicator extends PanelMenu.Button {
         this._typed = rest;
         this._needSpace = needSpace;
         this._erase(chars);
+    }
+
+    _copy() {
+        // "copy": put the selected text on the clipboard. Read from the selection itself (the one that
+        // middle-click would paste), not by pressing Ctrl+C, so it works the same in every app and a
+        // terminal never gets a Ctrl+C. Only in the window that had the focus when the word was spoken.
+        const win = this._focusWindow();
+        if (!win || win !== this._spokenWin) return;
+        this._clipBusy = true;   // a "paste" right after it waits for this
+        const clip = St.Clipboard.get_default();
+        clip.get_text(St.ClipboardType.PRIMARY, (_c, selected) => {
+            this._clipBusy = false;
+            if (this._destroyed) return;
+            if (selected) clip.set_text(St.ClipboardType.CLIPBOARD, selected);
+            else Main.notify('Voice typing', 'Nothing to copy: select the text first.');
+            this._flushWaiting();
+        });
+    }
+
+    _paste() {
+        // "paste": type the text that was copied last, like a spoken phrase ("scratch that" and "clear"
+        // take it back). Typed, not Ctrl+V, so it also works in terminals. Only into the window that had
+        // the focus when the word was spoken. Copied pictures or files: nothing.
+        const win = this._focusWindow();
+        if (!win || win !== this._spokenWin) return;
+        this._clipBusy = true;
+        St.Clipboard.get_default().get_text(St.ClipboardType.CLIPBOARD, (_c, copied) => {
+            this._clipBusy = false;
+            if (this._destroyed) return;
+            if (copied && win === this._focusWindow()) {
+                let text = copied.replace(/\r\n?/g, '\n');
+                if (text.length > PASTE_MAX) {
+                    text = text.slice(0, PASTE_MAX);
+                    Main.notify('Voice typing', `Only the first ${PASTE_MAX} characters of the copied text were pasted.`);
+                }
+                if (this._needSpace && !/^\s/.test(text)) text = ' ' + text;
+                this._remember(text);
+                this._typeText(text);
+                this._needSpace = !/\s$/.test(text);
+            }
+            this._flushWaiting();
+        });
     }
 
     _erase(chars) {
@@ -384,7 +432,8 @@ class AuxMicIndicator extends PanelMenu.Button {
         const kbd = this._keyboard();
         let t = GLib.get_monotonic_time();
         for (const ch of text) {
-            const keyval = Clutter.unicode_to_keysym(ch.codePointAt(0));
+            const keyval = ch === '\n' ? Clutter.KEY_Return : ch === '\t' ? Clutter.KEY_Tab
+                : Clutter.unicode_to_keysym(ch.codePointAt(0));
             kbd.notify_keyval(t++, keyval, Clutter.KeyState.PRESSED);
             kbd.notify_keyval(t++, keyval, Clutter.KeyState.RELEASED);
         }
@@ -447,6 +496,7 @@ class AuxMicIndicator extends PanelMenu.Button {
     destroy() {
         this._destroyed = true;
         this._waiting = [];
+        this._clipBusy = false;
         this._endErase();
         this._endFlash();
         this._releaseHotkey();

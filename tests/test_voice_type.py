@@ -125,6 +125,18 @@ class Commands(unittest.TestCase):
                   "Send it to them", "I am done", "Well done.", "Done, done"):
             self.assertIsNone(vt.command_for(t), t)
 
+    def test_copy(self):
+        for t in ("Copy.", "copy", "Copy that.", "Copy it.", "Copy this."):
+            self.assertEqual(vt.command_for(t), "copy", t)
+        for t in ("Copy the link.", "a hard copy", "Copy and paste."):
+            self.assertIsNone(vt.command_for(t), t)
+
+    def test_paste(self):
+        for t in ("Paste.", "paste", "Paste that.", "Paste it.", "Paste here."):
+            self.assertEqual(vt.command_for(t), "paste", t)
+        for t in ("Paste the link here.", "tomato paste", "Copy and paste."):
+            self.assertIsNone(vt.command_for(t), t)
+
     def test_clear(self):
         for t, want in (("Clear.", "1"), ("clear one", "1"), ("Clear two.", "2"), ("Clear 2", "2"), ("Clear to.", "2"),
                         ("Clear, too.", "2"), ("Clear three", "3"), ("Clear 3 words.", "3"), ("clear four", "4"),
@@ -527,11 +539,21 @@ class Engine(unittest.TestCase):
         for hears, line in (("New line.", "KEY shift-enter 1"), ("New paragraph.", "KEY shift-enter 2"),
                             ("Scratch that.", "UNDO"), ("Enter.", "SUBMIT"),
                             ("Clear.", "CLEAR 1"), ("Clear two.", "CLEAR 2"), ("Clear all.", "CLEAR all"),
-                            ("Send.", "SUBMIT"), ("Done.", "SUBMIT")):
+                            ("Send.", "SUBMIT"), ("Done.", "SUBMIT"), ("Paste.", "PASTE"), ("Paste that.", "PASTE"),
+                            ("Copy.", "COPY"), ("Copy that.", "COPY")):
             code, out = self.run_file(self.SPOKEN, STUB_HEARS=hears)
             self.assertEqual([l for l in out if not l.startswith("STATUS")], [line], hears)
         code, out = self.run_file(self.SPOKEN, STUB_HEARS="New line.", VOICE_NEWLINE_KEY="enter")
         self.assertIn("KEY enter 1", out)
+
+    def test_short_paste_is_obeyed(self):
+        # "paste" is short and mostly hiss: a real one with little voice (100 ms, as measured) still pastes
+        short = silence(600) + voice(100) + hiss(250, level=3000) + silence(1300)
+        code, out = self.run_file(short, STUB_HEARS="Paste.", VOICE_MIN_SPEECH_MS="90")
+        self.assertEqual([l for l in out if not l.startswith("STATUS")], ["PASTE"])
+        # noise without voice never reaches Whisper: nothing
+        code, out = self.run_file(self.NOISE, STUB_HEARS="Paste.")
+        self.assertEqual([l for l in out if not l.startswith("STATUS")], [])
 
     def test_commands_can_be_switched_off(self):
         for hears in ("New line.", "Scratch that.", "Enter."):
@@ -539,7 +561,7 @@ class Engine(unittest.TestCase):
             self.assertEqual([l for l in out if not l.startswith("STATUS")], ["TEXT " + hears])
 
     def test_enter_only_as_the_whole_clearly_spoken_phrase(self):
-        for hears in ("Enter your name.", "Press the enter key.", "Enter. Enter."):
+        for hears in ("Enter your name.", "Press the enter key.", "Enter. Enter.", "Paste the link."):
             code, out = self.run_file(self.SPOKEN, STUB_HEARS=hears)
             self.assertEqual([l for l in out if not l.startswith("STATUS")], ["TEXT " + hears])
         # a blip that is too short to be a clearly spoken word: nothing at all happens

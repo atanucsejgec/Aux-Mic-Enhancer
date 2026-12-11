@@ -33,7 +33,7 @@ VOICE_PAUSE_MS=700
 # 1 = give Whisper your words and the previous phrase as a hint (better spelling and punctuation)
 #VOICE_PROMPT=1
 # 1 = spoken commands, only when they are the whole phrase: "new line", "new paragraph", "scratch that",
-# "enter", "send", "done"
+# "clear", "copy", "paste", "enter", "send", "done"
 #VOICE_COMMANDS=1
 # Key for "new line": shift-enter (a new line without sending the message in chat apps) or enter
 #VOICE_NEWLINE_KEY=shift-enter
