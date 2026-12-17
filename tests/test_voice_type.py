@@ -5,8 +5,8 @@ replaced by a small stand-in that writes what it was asked to do into a log file
 
     python3 -m unittest discover -s tests -v
 """
-import array, http.server, importlib.machinery, importlib.util, json, math, os, random, shutil, signal, stat
-import subprocess, sys, tempfile, textwrap, threading, time, unittest, wave
+import array, base64, hashlib, http.server, importlib.machinery, importlib.util, json, math, os, random, shutil, signal, stat
+import socket, struct, subprocess, sys, tempfile, textwrap, threading, time, unittest, wave
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENGINE = os.path.join(REPO, "voice-type", "voice-type")
@@ -511,6 +511,75 @@ class FakeGemini:
         self.httpd.shutdown(); self.httpd.server_close()
 
 
+class FakeLive:
+    """A stand-in for Gemini Transcribe Live over a real (unencrypted) WebSocket."""
+
+    def __init__(self, text="New line.", fail=None):
+        self.text, self.fail, self.setups, self.turns, self.keys = text, fail, [], [], []
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.url = f"ws://127.0.0.1:{self.sock.getsockname()[1]}/live"
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.talk, args=(c,), daemon=True).start()
+
+    def talk(self, c):
+        f = c.makefile("rb")
+        head = {}
+        for line in iter(f.readline, b"\r\n"):
+            k, _, v = line.decode().partition(":")
+            head[k.lower()] = v.strip()
+        self.keys.append(head["x-goog-api-key"])
+        if self.fail == "refuse":
+            c.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n"); c.close(); return
+        accept = base64.b64encode(hashlib.sha1((head["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+        c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+
+        def send(o):
+            d = json.dumps(o).encode()
+            c.sendall(b"\x81" + (bytes([len(d)]) if len(d) < 126 else b"\x7e" + struct.pack(">H", len(d))) + d)
+
+        audio = finished = 0
+        while True:
+            h = f.read(2)
+            if len(h) < 2:
+                f.close(); c.close(); return
+            n = h[1] & 127
+            n = struct.unpack(">H", f.read(2))[0] if n == 126 else struct.unpack(">Q", f.read(8))[0] if n == 127 else n
+            mask = f.read(4)
+            m = json.loads(bytes(b ^ mask[i % 4] for i, b in enumerate(f.read(n))))
+            if "setup" in m:
+                self.setups.append(m["setup"]); send({"setupComplete": {}})
+                continue
+            m = m["realtimeInput"]
+            if "activityStart" in m:
+                audio = 0
+            elif "audio" in m:
+                first = not audio
+                audio += len(base64.b64decode(m["audio"]["data"]))
+                if first:
+                    send({"serverContent": {"interimInputTranscription": {"text": self.text.split()[0]}}})
+                if self.fail == "hang up":
+                    c.shutdown(socket.SHUT_RDWR); c.close(); return
+            elif "activityEnd" in m:
+                self.turns.append(audio)
+                if self.fail == "silent":
+                    continue
+                finished += 1
+                if finished == 1:                        # like the real one: no text for later phrases of a connection
+                    send({"serverContent": {"inputTranscription": {"text": self.text}}})
+                    send({"serverContent": {"generationComplete": True}})
+                send({"serverContent": {}, "voiceActivity": {"type": "ACTIVITY_END"}})
+
+    def close(self):
+        self.sock.close()
+
+
 class Engine(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="voice-type-test-")
@@ -783,6 +852,56 @@ class Engine(unittest.TestCase):
         code, out = self.gemini(FakeGemini(), key=None)
         self.assertEqual(code, 1)
         self.assertTrue(out[-1].startswith("ERROR No Gemini API key yet"), out)
+
+    def run_live(self, live, data=None, **env):
+        server = FakeGemini(text="From the recording.")
+        try:
+            return self.gemini(server, "gemini bn-IN\nlive", data=data, VOICE_GEMINI_LIVE_URL=live.url, **env)[1], server.requests
+        finally:
+            live.close()
+
+    def test_live_shows_the_words_and_then_types_the_phrase(self):
+        with open(self.dir + "/words.txt", "w") as f:
+            f.write("GitHub\n")
+        live = FakeLive("Hello there friend.")
+        out, recordings = self.run_live(live, self.SPOKEN + self.SPOKEN)
+        self.assertEqual([l for l in out if l.split()[0] in ("PART", "TEXT")].count("TEXT Hello there friend."), 2, out)
+        self.assertIn("PART Hello", out)
+        self.assertLess(out.index("PART Hello"), out.index("TEXT Hello there friend."))
+        self.assertEqual(recordings, [], "nothing is sent twice")
+        self.assertGreaterEqual(live.keys.count(self.KEY), 2, "a connection for each phrase")
+        self.assertEqual(live.setups[0]["inputAudioTranscription"], {"languageCodes": ["bn-IN"], "customVocabulary": ["GitHub"]})
+        for size in live.turns:                          # 900 ms of voice + the pause + 300 ms before it
+            self.assertGreater(size, 2 * RATE * 1.5)
+
+    def test_live_command_takes_the_words_away(self):
+        out, _ = self.run_live(FakeLive("New line."))
+        self.assertLess(out.index("PART New"), out.index("PART"))
+        self.assertLess(out.index("PART"), out.index("KEY shift-enter 1"))
+
+    def test_live_gets_no_noise(self):
+        live = FakeLive()
+        out, recordings = self.run_live(live, self.NOISE)
+        self.assertEqual((live.turns, recordings), ([], []))
+
+    def test_live_problems_fall_back_to_the_recording(self):
+        for fail in ("refuse", "hang up", "silent"):
+            out, recordings = self.run_live(FakeLive(fail=fail))
+            self.assertIn("TEXT From the recording.", out, fail)
+            self.assertEqual(len(recordings), 1)
+            self.assertFalse([l for l in out if l.startswith("ERROR")], out)
+
+    def test_switches_in_the_mode_file(self):
+        path = self.home + "/.config/voice-type-mode"
+        show = "import importlib.machinery as m; v = m.SourceFileLoader('v', %r).load_module(); s = v.load_settings(); " \
+               "print(s['VOICE_MODE'], s['VOICE_GEMINI_LIVE'], s.get('VOICE_IDLE_STOP_S'))" % ENGINE
+        env = {k: v for k, v in self.env.items() if k != "VOICE_IDLE_STOP_S"}
+        for text, want in (("gemini hi-IN\nlive\nkeep-on\n", "gemini hi-IN 1 0"), ("whisper\nkeep-on\n", "whisper 0 0"),
+                           ("gemini auto\n", "gemini auto 0 None")):
+            with open(path, "w") as f:
+                f.write(text)
+            p = subprocess.run([sys.executable, "-B", "-W", "ignore", "-c", show], env=env, capture_output=True, text=True)
+            self.assertEqual(p.stdout.strip(), want, p.stderr)
 
     def save_key(self, server, key):
         p = subprocess.run([sys.executable, ENGINE, "--save-key"], env={**self.env, "VOICE_GEMINI_URL": server.url},

@@ -8,6 +8,8 @@
 .voice-type-row:focus { background-color: rgba(128, 128, 128, 0.30); }
 .voice-type-check { margin-right: 10px; }
 .voice-type-detail { font-size: 0.9em; opacity: 0.75; }
+.voice-type-line { height: 1px; background-color: rgba(128, 128, 128, 0.35); margin: 8px 12px; }
+.voice-type-words { background-color: rgba(30, 30, 30, 0.92); color: #ffffff; border-radius: 14px; padding: 10px 18px; font-size: 1.15em; }
 .voice-type-key-head { padding: 14px 12px 4px 12px; spacing: 10px; }
 .voice-type-key-field { padding: 0 12px; spacing: 8px; }
 .voice-type-small { padding: 6px 14px; }

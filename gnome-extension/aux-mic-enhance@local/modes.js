@@ -21,8 +21,19 @@ export function hotkeys(conf) {
 
 /** The saved line as one of the modes: 'whisper', 'gemini auto', 'gemini bn-IN'. */
 export function parseMode(line) {
-    const m = line.trim().match(/^gemini(?:\s+(auto|[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*))?$/);
+    const m = line.split('\n')[0].trim().match(/^gemini(?:\s+(auto|[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*))?$/);
     return m ? `gemini ${m[1] ?? 'auto'}` : 'whisper';
+}
+
+/** The switches below the first line: {live, keepOn}. */
+export function parseSwitches(text) {
+    const lines = text.split('\n').slice(1).map(l => l.trim());
+    return {live: lines.includes('live'), keepOn: lines.includes('keep-on')};
+}
+
+/** The text of ~/.config/voice-type-mode. */
+export function modeFile(mode, {live, keepOn}) {
+    return [mode, ...live ? ['live'] : [], ...keepOn ? ['keep-on'] : []].join('\n') + '\n';
 }
 
 function languageName(code, inLocale) {

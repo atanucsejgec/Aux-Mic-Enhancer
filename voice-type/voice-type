@@ -5,6 +5,8 @@ Listens on the enhanced mic, cuts the audio at your pauses, transcribes each phr
 whisper.cpp on the GPU (or, if you choose it, with Google's Gemini) and prints one line per event on stdout:
 
     STATUS starting | STATUS listening | STATUS transcribing | STATUS timeout | STATUS stopped
+    PART [words]             the phrase so far, while it is still being spoken (Gemini Live only). It replaces
+                             the PART before it; an empty one takes it away
     TEXT <phrase>            type this
     KEY <enter|shift-enter> [count]     press this key ("new line", "new paragraph")
     UNDO                     delete the last thing that was typed ("scratch that")
@@ -48,9 +50,13 @@ Settings come from environment variables or ~/.config/voice-type.conf (KEY=value
 
 Which engine and language: ~/.config/voice-type-mode, one line, written by the popup of the GNOME extension
 (hold the voice typing key):   "whisper"  |  "gemini auto"  |  "gemini bn-IN"  (any language code Gemini knows)
+More lines in that file are switches:  "live" = with Gemini, show the words while you speak (Gemini Transcribe Live)
+                                       "keep-on" = never stop by itself (as VOICE_IDLE_STOP_S=0)
     VOICE_MODE       overrides that file, e.g. "gemini hi-IN"
     VOICE_GEMINI_KEY_FILE    your own Gemini API key (default ~/.config/voice-type-gemini.key)
     VOICE_GEMINI_MODEL       default gemini-transcribe-1
+    VOICE_GEMINI_LIVE        1 = the "live" switch
+    VOICE_GEMINI_LIVE_MODEL  default gemini-transcribe-live-1
 With Gemini every phrase is sent to Google over the internet. With Whisper nothing leaves this computer.
 "voice-type --save-key" reads a key from stdin, checks it with Google and saves it (readable only by you).
 
@@ -82,8 +88,9 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _stop_signal)
     signal.signal(signal.SIGINT, _stop_signal)
 
-import array, base64, collections, glob, json, math, os, re, queue, shutil, subprocess, sys, tempfile, time, uuid, wave  # noqa: E402,E401
-import urllib.error, urllib.request  # noqa: E402,E401
+import array, base64, collections, glob, json, math, os, re, queue, select, shutil, socket, ssl, struct, subprocess, sys  # noqa: E402,E401
+import tempfile, time, uuid, wave  # noqa: E402,E401
+import urllib.error, urllib.parse, urllib.request  # noqa: E402,E401
 
 RATE = 16000
 FRAME = 480                      # 30 ms
@@ -96,15 +103,21 @@ IDLE_UNIT = "voice-type-server-idle"
 LINGER_UNIT = "voice-type-mic-linger"
 MODE_FILE = "~/.config/voice-type-mode"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_LIVE_URL = ("wss://generativelanguage.googleapis.com/ws/"
+                   "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
+
+
+def read_lines(path):
+    """The lines of a small file, [] if there is none."""
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as f:
+            return [line.strip() for line in f]
+    except (OSError, UnicodeDecodeError):
+        return []
 
 
 def read_line(path):
-    """The first line of a small file, '' if there is none."""
-    try:
-        with open(os.path.expanduser(path), encoding="utf-8") as f:
-            return f.readline().strip()
-    except (OSError, UnicodeDecodeError):
-        return ""
+    return (read_lines(path) or [""])[0]
 
 
 def load_settings():
@@ -137,8 +150,16 @@ def load_settings():
     s.setdefault("VOICE_GEMINI_KEY_FILE", os.path.expanduser("~/.config/voice-type-gemini.key"))
     s.setdefault("VOICE_GEMINI_MODEL", "gemini-transcribe-1")
     s.setdefault("VOICE_GEMINI_URL", GEMINI_URL)         # (changed only by the tests)
-    if "VOICE_MODE" not in os.environ:                   # what was chosen in the popup
-        s["VOICE_MODE"] = read_line(MODE_FILE) or s.get("VOICE_MODE", "")
+    s.setdefault("VOICE_GEMINI_LIVE_MODEL", "gemini-transcribe-live-1")
+    s.setdefault("VOICE_GEMINI_LIVE_URL", GEMINI_LIVE_URL)
+    s.setdefault("VOICE_GEMINI_LIVE", "0")
+    chosen = read_lines(MODE_FILE)                       # what was chosen in the popup
+    if "VOICE_MODE" not in os.environ:
+        s["VOICE_MODE"] = (chosen or [""])[0] or s.get("VOICE_MODE", "")
+    if "VOICE_GEMINI_LIVE" not in os.environ and "live" in chosen[1:]:
+        s["VOICE_GEMINI_LIVE"] = "1"
+    if "VOICE_IDLE_STOP_S" not in os.environ and "keep-on" in chosen[1:]:
+        s["VOICE_IDLE_STOP_S"] = "0"
     if not s.get("WHISPER_MODEL"):
         models = sorted(glob.glob(os.path.join(s["WHISPER_DIR"], "models", "ggml-*.bin")))
         s["WHISPER_MODEL"] = models[0] if models else ""
@@ -157,9 +178,13 @@ def number(cfg, key, default):
         return float(default)
 
 
+SAYING = threading.Lock()                               # lines come from more than one thread
+
+
 def say(kind, msg=""):
     try:
-        print(f"{kind} {msg}".rstrip(), flush=True)
+        with SAYING:
+            print(f"{kind} {msg}".rstrip(), flush=True)
     except (BrokenPipeError, ValueError):
         _stop_signal()                                   # nobody is reading any more: wind down
 
@@ -536,6 +561,234 @@ class Gemini:
                         for c in step.get("content") or [] if c.get("text"))
 
 
+# ---- Gemini Transcribe Live: the words come back while you are still speaking ------------------
+class WebSocket:
+    """Just enough of a WebSocket client for JSON messages (standard library only)."""
+
+    def __init__(self, url, headers, timeout=10):
+        u = urllib.parse.urlsplit(url)
+        secure = u.scheme == "wss"
+        self.sock = socket.create_connection((u.hostname, u.port or (443 if secure else 80)), timeout)
+        try:
+            if secure:
+                self.sock = ssl.create_default_context().wrap_socket(self.sock, server_hostname=u.hostname)
+            lines = [f"GET {u.path or '/'} HTTP/1.1", f"Host: {u.netloc}", "Upgrade: websocket", "Connection: Upgrade",
+                     "Sec-WebSocket-Key: " + base64.b64encode(os.urandom(16)).decode(), "Sec-WebSocket-Version: 13",
+                     *(f"{k}: {v}" for k, v in headers.items())]
+            self.sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+            self.file = self.sock.makefile("rb")
+            status = self.file.readline(2000).decode("latin-1").strip()
+            while self.file.readline(8000) not in (b"\r\n", b"\n", b""):
+                pass
+            if " 101 " not in status + " ":
+                raise OSError("refused: " + status)
+        except BaseException:
+            self.sock.close()
+            raise
+
+    def _send(self, opcode, data):
+        n, mask = len(data), os.urandom(4)
+        size = bytes([128 | n]) if n < 126 else b"\xfe" + struct.pack(">H", n) if n < 65536 else b"\xff" + struct.pack(">Q", n)
+        key = (mask * (n // 4 + 1))[:n]
+        body = (int.from_bytes(data, "big") ^ int.from_bytes(key, "big")).to_bytes(n, "big")
+        self.sock.sendall(bytes([128 | opcode]) + size + mask + body)
+
+    def send(self, message):
+        self._send(1, json.dumps(message).encode())
+
+    def _read(self, n):
+        data = self.file.read(n)
+        if len(data) < n:
+            raise OSError("connection closed")
+        return data
+
+    def receive(self):
+        data = b""
+        while True:
+            first, n = self._read(2)
+            n &= 127
+            if n == 126:
+                n = struct.unpack(">H", self._read(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._read(8))[0]
+            if n > 10_000_000:
+                raise OSError("message too long")
+            part, opcode = self._read(n), first & 15
+            if opcode == 8:
+                raise OSError("closed by Google: " + part[2:].decode("utf-8", "replace")[:200])
+            if opcode in (9, 10):                        # ping / pong. (Only the sending thread may write, and Google
+                continue                                 # sees the audio: no answer needed)
+            data += part
+            if first & 128:
+                return json.loads(data)
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+class Turn:
+    """One spoken phrase on its way through the live connection."""
+
+    def __init__(self):
+        self.done, self.text, self.ok, self.shown = threading.Event(), "", False, False
+        self.ws = None
+
+
+class Live:
+    """Sends a phrase to Gemini while it is being spoken. Nothing here raises: a phrase that did not make it
+    has ok=False, and is then transcribed the normal way from the recording.
+
+    Every phrase has a connection of its own: Google sends a final text only for the first phrase of a connection
+    (seen 2026-12-17, with its own and with our phrase ends). The next one is opened in advance, so nobody waits."""
+    MAX_AGE = 8 * 60                                     # Google ends a connection after 10 minutes
+
+    def __init__(self, cfg, gemini, on_words, need_voice=True):
+        self.url, self.model, self.gemini = cfg["VOICE_GEMINI_LIVE_URL"], cfg["VOICE_GEMINI_LIVE_MODEL"], gemini
+        self.on_words, self.need_voice = on_words, need_voice
+        self.out = queue.Queue()
+        self.spare, self.born = None, 0                  # the open connection for the next phrase
+        self.turn, self.sent, self.look_at = None, 0, 0
+        threading.Thread(target=self._sender, daemon=True).start()
+        self.out.put(("connect", None))
+
+    # -- called from the microphone loop, once per 30 ms
+    def follow(self, seg):
+        """Look at the phrase being recorded and pass on what is new."""
+        frames = seg.phrase
+        if not frames:
+            if self.turn:                                # it was too short or too quiet to be a phrase
+                self._end().shown and self.on_words("")
+            self.sent = self.look_at = 0
+            return
+        if not self.turn:
+            # The same rules as for a whole phrase: noise and clicks are never sent
+            if seg.speech_frames < seg.min_speech or max(seg.levels) < seg.min_peak or len(frames) < self.look_at:
+                return
+            if self.need_voice and voice_evidence(b"".join(frames), ANY_VOICE_MS)[0] < ANY_VOICE_MS:
+                self.look_at = len(frames) + 10
+                return
+            self.turn, self.sent = Turn(), 0
+            self.out.put(("start", self.turn))
+        if len(frames) - self.sent >= 3:
+            self._audio(frames)
+
+    def _audio(self, frames):
+        self.out.put(("audio", (self.turn, b"".join(frames[self.sent:]))))
+        self.sent = len(frames)
+
+    def _end(self):
+        turn, self.turn, self.sent, self.look_at = self.turn, None, 0, 0
+        self.out.put(("end", turn))
+        return turn
+
+    def phrase_done(self, pcm):
+        """The recorder finished a phrase: returns its Turn, or None if it was never started."""
+        if not self.turn:
+            return None
+        rest = pcm[self.sent * BYTES_PER_FRAME:]
+        if rest:
+            self.out.put(("audio", (self.turn, rest)))
+        return self._end()
+
+    def close(self):
+        self.out.put(("close", None))
+
+    # -- the connections
+    def _sender(self):
+        while True:
+            what, x = self.out.get()
+            try:
+                if what == "connect":
+                    self._prepare()
+                elif what == "start":
+                    self._prepare()
+                    x.ws, self.spare = self.spare, None
+                    threading.Thread(target=self._receiver, args=(x,), daemon=True).start()
+                    x.ws.send({"realtimeInput": {"activityStart": {}}})
+                elif what == "audio":
+                    turn, data = x
+                    if not turn.done.is_set():
+                        turn.ws.send({"realtimeInput": {"audio": {"data": base64.b64encode(data).decode(),
+                                                                  "mimeType": f"audio/pcm;rate={RATE}"}}})
+                elif what == "end":
+                    if not x.done.is_set():
+                        x.ws.send({"realtimeInput": {"activityEnd": {}}})
+                    if not STOPPING.is_set():
+                        self.out.put(("connect", None))
+                else:
+                    if self.spare:
+                        self.spare.close()
+                    return
+            except (OSError, ValueError) as e:
+                self._explain(e)
+                turn = x[0] if what == "audio" else x
+                if turn:
+                    self.give_up(turn)
+
+    def _explain(self, e):
+        debug(f"Gemini Live: {type(e).__name__} {str(e)[:160]}".replace(self.gemini.key or "\0", "<key>"))
+
+    def _prepare(self):
+        """Make sure there is an open connection for the next phrase."""
+        if self.spare:
+            # anything to read on an idle connection means that Google is closing it
+            if time.time() - self.born < self.MAX_AGE and not select.select([self.spare.sock], [], [], 0)[0]:
+                return
+            self.spare.close()
+            self.spare = None
+        t0 = time.time()
+        ws = WebSocket(self.url, {"x-goog-api-key": self.gemini.key})
+        try:
+            options = {"languageCodes": [] if self.gemini.language == "auto" else [self.gemini.language]}
+            if self.gemini.words:
+                options["customVocabulary"] = self.gemini.words
+            ws.send({"setup": {"model": "models/" + self.model, "generationConfig": {"responseModalities": ["TEXT"]},
+                               "inputAudioTranscription": options,
+                               "realtimeInputConfig": {"automaticActivityDetection": {"disabled": True}}}})
+            if "setupComplete" not in ws.receive():
+                raise OSError("unexpected answer")
+            ws.sock.settimeout(60)                       # a phrase is at most 25 s long
+        except BaseException:
+            ws.close()
+            raise
+        self.spare, self.born = ws, time.time()
+        debug(f"Gemini Live connected in {time.time() - t0:.2f} s")
+
+    @staticmethod
+    def give_up(turn):
+        """This phrase will be transcribed the normal way."""
+        turn.done.set()
+        if turn.ws:
+            turn.ws.close()
+
+    def _receiver(self, turn):
+        try:
+            while not turn.done.is_set():
+                message = turn.ws.receive()
+                content = message.get("serverContent") or {}
+                words = (content.get("interimInputTranscription") or {}).get("text")
+                if words and not turn.done.is_set():
+                    turn.shown = True
+                    self.on_words(words)
+                final = (content.get("inputTranscription") or {}).get("text")
+                if final:
+                    turn.text = f"{turn.text} {final}".strip()
+                if content.get("generationComplete"):
+                    turn.ok = True
+                    break
+                if (message.get("voiceActivity") or {}).get("type") == "ACTIVITY_END":
+                    turn.ok = bool(turn.text)            # the phrase is over for Google, with or without a text
+                    break
+        except (OSError, ValueError) as e:
+            if not turn.done.is_set():
+                self._explain(e)
+        self.give_up(turn)                               # (with ok=True: just the end)
+
+
 def save_key(cfg, key):
     """Check a Gemini key with Google and save it, readable only by this user. Returns (saved?, message)."""
     key = key.strip()
@@ -575,6 +828,7 @@ class Transcriber(threading.Thread):
         self.port = int(number(cfg, "VOICE_SERVER_PORT", 8178))
         self.base = f"http://127.0.0.1:{self.port}"
         self.gemini = Gemini(cfg) if gemini_language(cfg.get("VOICE_MODE", "")) else None
+        self.live = None                                 # started in begin()
         self.use_server = not self.gemini and cfg["VOICE_SERVER"] == "1" and os.access(self.server_bin, os.X_OK)
         self.server_ready = threading.Event()
         self.launch = threading.Lock()                   # start of the server vs. the idle timer at the end
@@ -593,11 +847,16 @@ class Transcriber(threading.Thread):
         self.tmp = tempfile.mkdtemp(prefix="voice-type-", dir=os.environ.get("XDG_RUNTIME_DIR") or None)
         self.start()
         if self.gemini:
+            if self.cfg["VOICE_GEMINI_LIVE"] == "1":
+                self.live = Live(self.cfg, self.gemini, self.show_words, self.need_voice)
             return
         if self.use_server:
             threading.Thread(target=self.start_server, daemon=True).start()
         # A wrong GPU number does not fail: whisper.cpp quietly uses the CPU, 10x slower. Say so.
         threading.Thread(target=lambda: (p := self.gpu_problem(self.gpu_list())) and self.error(p), daemon=True).start()
+
+    def show_words(self, words):
+        say("PART", apply_fixes(clean_text(words), self.fixes))
 
     def error(self, msg):
         if msg not in self.said:
@@ -722,8 +981,15 @@ class Transcriber(threading.Thread):
         debug(f"whisper-server ready after {time.time() - t0:.1f} s")
         self.server_ready.set()
 
-    def transcribe(self, path, prompt=""):
+    def transcribe(self, path, prompt="", turn=None):
         """(text, Whisper's confidence in the first word or None). Raises WhisperError."""
+        if turn:
+            if not turn.done.wait(6):
+                debug("Gemini Live did not answer in time")
+                self.live.give_up(turn)
+            if turn.ok:
+                return turn.text, None
+            debug("sending the recording of this phrase instead")
         if self.gemini:
             return self.gemini.transcribe(path), None
         if self.use_server:
@@ -799,14 +1065,14 @@ class Transcriber(threading.Thread):
             return f"no Whisper model found in {self.cfg['WHISPER_DIR']}/models (set WHISPER_MODEL)"
         return None
 
-    def hear(self, path, pcm):
+    def hear(self, path, pcm, turn=None):
         """Transcribe one phrase and decide: ('text', str) | ('line' | 'paragraph' | 'undo' | 'submit' | 'copy' | 'paste' | 'clear N', None) | None."""
         if self.need_voice and voice_evidence(pcm, ANY_VOICE_MS)[0] < ANY_VOICE_MS:
             debug("no voice in this sound (hiss, fan, clicks...) -> dropped")
             return None
         previous = self.history[-1] if self.history else ""
         prompt = build_prompt(self.words, previous) if self.prompting and not self.gemini else ""
-        out, word_p = self.transcribe(path, prompt)
+        out, word_p = self.transcribe(path, prompt, turn)
         text = clean_text(out)
         if prompt and text and echoes_prompt(text, prompt):
             # it may only be repeating the hint: ask again without one and believe that answer
@@ -842,7 +1108,7 @@ class Transcriber(threading.Thread):
             job = self.jobs.get()
             if job is None:
                 return
-            pcm, seconds = job
+            pcm, seconds, turn = (*job, None)[:3]
             self.busy = True
             n += 1
             path = os.path.join(self.tmp, f"p{n}.wav")
@@ -850,8 +1116,10 @@ class Transcriber(threading.Thread):
                 write_wav(path, pcm)
                 say("STATUS", "transcribing")
                 t0 = time.time()
-                result = self.hear(path, pcm)
-                debug(f"{seconds:.1f}s phrase done in {time.time() - t0:.2f} s ({'gemini' if self.gemini else 'server' if self.use_server else 'cli'})")
+                result = self.hear(path, pcm, turn)
+                if turn and turn.shown and not (result and result[0] == "text"):
+                    say("PART")                          # a command or nothing: take the shown words away
+                debug(f"{seconds:.1f}s phrase done in {time.time() - t0:.2f} s ({'gemini live' if turn and turn.ok else 'gemini' if self.gemini else 'server' if self.use_server else 'cli'})")
                 if result:
                     kind, text = result
                     if kind == "text":
@@ -878,6 +1146,8 @@ class Transcriber(threading.Thread):
                         self.history.append("")          # "scratch that" then takes back the new line
                     self.typed += 1
             except WhisperError as e:
+                if turn and turn.shown:
+                    say("PART")
                 self.error(str(e))
             except Exception as e:                       # noqa: BLE001
                 self.error(f"voice typing problem: {e}")
@@ -894,6 +1164,8 @@ class Transcriber(threading.Thread):
         if self.is_alive():
             self.jobs.put(None)
             self.join()
+        if self.live:
+            self.live.close()
         self.schedule_idle_stop()
         if self.tmp:
             shutil.rmtree(self.tmp, ignore_errors=True)
@@ -1153,7 +1425,9 @@ def main():
                             say("STATUS", "listening")
                         debug(f"ready to listen after {time.time() - t_start:.1f} s")
                     else:
-                        tr.jobs.put(event[1:])
+                        tr.jobs.put((*event[1:], tr.live and tr.live.phrase_done(event[1])))
+                if tr.live and seg.ready:
+                    tr.live.follow(seg)
                 if tr.typed != seen_typed or tr.busy or not tr.jobs.empty():
                     seen_typed = tr.typed                # words were typed (or are on the way): reset
                     last_voice = seg.frame_no
@@ -1165,7 +1439,7 @@ def main():
         if rec:
             rec.wait()
             for event in seg.flush():                    # the phrase you were saying when you stopped
-                tr.jobs.put(event[1:])
+                tr.jobs.put((*event[1:], tr.live and tr.live.phrase_done(event[1])))
     finally:
         if rec and rec.poll() is None:
             rec.kill()

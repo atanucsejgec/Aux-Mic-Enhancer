@@ -70,7 +70,7 @@ The installer finds whisper.cpp automatically, or pass `--whisper-dir <folder>`.
 - Put names and technical terms in `~/.config/voice-type-words.txt`, one per line, and they are spelled your way.
   A copy of the author's list is kept in `voice-type/my-words.txt`; `install.sh` uses it on a new computer (change it to your own words).
 - **Hold Page Up** to switch language: English with Whisper on your computer, or Bengali, Hindi and others with Google Gemini
-  (your own API key; what you say is then sent to Google). [Details](voice-type/README.md#bengali-hindi-and-other-languages-google-gemini)
+  (your own API key; what you say is then sent to Google). **Google Transcribe Live** shows the words while you speak. [Details](voice-type/README.md#bengali-hindi-and-other-languages-google-gemini)
 - Whisper keeps typing the same thing wrong? Add a line like `get hub = GitHub` to `~/.config/voice-type-fixes.txt`.
 - The mic switches off as soon as you stop. To keep it open for a moment, so the next Page Up is ready at once, set
   `VOICE_MIC_LINGER_S=45` in `~/.config/voice-type.conf`.

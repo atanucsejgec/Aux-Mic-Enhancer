@@ -41,6 +41,7 @@ const program = name => {
 const TOGGLE = program('aux-mic-toggle');
 const VOICE_TYPE = program('voice-type');
 const SCREEN_LENS = GLib.build_filenamev([HOME_BIN, 'screen-lens']);
+const SETTLE_MS = 250;
 const HOLD_MS = 500;          // the voice typing key held this long opens the popup
 const READY_FLASH_MS = 2000;
 const PILL = 'border-radius: 12px; padding: 2px 7px;';
@@ -72,8 +73,13 @@ class AuxMicIndicator extends PanelMenu.Button {
         this._lens = null;           // running screen-lens process
         this._lensBusy = false;      // screenshot being taken
         this._chooser = null;        // the open popup
+        this._settleId = 0;          // timer after the popup was closed
+        this._holdWasDictating = false;
         this._holdId = 0;            // timer while the voice typing key is down
         this._startOnRelease = false;
+        this._resume = false;        // go on dictating after the popup is closed
+        this._partWin = null;        // window that shows the words of an unfinished phrase (Gemini Live)
+        this._bubble = null;         // the same at the bottom of the screen, for apps that can't show them
 
         this.connect('button-press-event', (_a, ev) => {
             if (ev.get_button() === Clutter.BUTTON_SECONDARY) this._openChooser();
@@ -94,6 +100,7 @@ class AuxMicIndicator extends PanelMenu.Button {
         // "scratch that" may only delete our own text: forget it as soon as another window gets the focus
         this._focusId = global.display.connect('notify::focus-window', () => {
             this._typed = [];
+            this._showPart('');
             this._endErase();        // never press Backspace in another window
         });
         this._refresh();
@@ -143,6 +150,8 @@ class AuxMicIndicator extends PanelMenu.Button {
         if (!this._knowsRelease) { this._toggleDictation(); return; }
         // Stopping happens at once. Starting waits for the release, because it may become a "hold".
         this._startOnRelease = !this._dictation;
+        this._holdWasDictating = !!this._dictation;
+        this._resume = false;
         this._stopDictation();
         this._endHold();
         this._holdId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, HOLD_MS, () => {
@@ -154,8 +163,30 @@ class AuxMicIndicator extends PanelMenu.Button {
 
     _onVoiceKeyUp() {
         if (!this._holdId) return;       // it was a hold: the popup is open
+        this._holdWasDictating = false;
         this._endHold();
         if (this._startOnRelease && !this._dictation) this._startDictation();
+    }
+
+    _chooserClosed() {
+        this._chooser = null;
+        if (this._destroyed) return;
+        // give the window a moment to get the keyboard back, then type what was finished meanwhile
+        this._settleId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, SETTLE_MS, () => {
+            this._settleId = 0;
+            this._flushWaiting();
+            this._resumeDictation();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _resumeDictation() {
+        // the last phrase of the old engine may still be on its way: then its end calls this again
+        if (!this._resume || this._destroyed || this._chooser || this._settleId || this._dictation) return;
+        this._resume = false;
+        const needSpace = this._needSpace;
+        this._startDictation();
+        this._needSpace = needSpace;     // it goes on in the same text
     }
 
     _endHold() {
@@ -165,10 +196,13 @@ class AuxMicIndicator extends PanelMenu.Button {
 
     _openChooser() {
         if (this._chooser) return;
-        this._stopDictation();           // the new choice counts from the next start
+        // Opened while dictating: stop, and go on with the new choice when the popup is closed
+        this._resume = !!this._dictation || this._holdWasDictating;
+        this._holdWasDictating = false;
+        this._stopDictation();
         const chooser = new Chooser(VOICE_TYPE);
         this._chooser = chooser;
-        chooser.connect('destroy', () => { if (this._chooser === chooser) this._chooser = null; });
+        chooser.connect('destroy', () => { if (this._chooser === chooser) this._chooserClosed(); });
         if (!chooser.open()) chooser.destroy();      // something else has the keyboard (e.g. the lock screen)
     }
 
@@ -246,7 +280,9 @@ class AuxMicIndicator extends PanelMenu.Button {
                 this._dictation = null;
                 this._dictState = null;
                 this._endFlash();
+                this._showPart('');
                 this._show();
+                this._resumeDictation();
             }
         });
     }
@@ -296,11 +332,18 @@ class AuxMicIndicator extends PanelMenu.Button {
     }
 
     _onEngineLine(line) {
+        if (this._chooser || this._settleId) {       // never type into the popup (its key field)
+            if (!line.startsWith('PART')) this._waiting.push(line);
+            return;
+        }
         if (this._eraseId || this._clipBusy) { this._waiting.push(line); return; }   // keep the order of what is typed
         const sp = line.indexOf(' ');
         const kind = sp < 0 ? line : line.slice(0, sp);
         const msg = sp < 0 ? '' : line.slice(sp + 1);
-        if (kind === 'TEXT' && msg) {
+        if (kind === 'PART') {
+            this._showPart(msg);
+        } else if (kind === 'TEXT' && msg) {
+            this._showPart('');
             const text = (this._needSpace ? ' ' : '') + msg;
             this._remember(text);
             this._typeText(text);
@@ -462,6 +505,42 @@ class AuxMicIndicator extends PanelMenu.Button {
         this._flushWaiting();
     }
 
+    // ---------- the words of a phrase that is still being spoken ----------
+    _showPart(words) {
+        // Shown as "preedit": underlined text at the cursor that belongs to the input method, not to the
+        // document, so nothing has to be deleted when the words change. Apps without it get a bubble.
+        const im = Main.inputMethod, win = this._focusWindow();
+        const inApp = im?.currentFocus && win;
+        if (!words || !inApp || this._partWin !== win) this._clearPreedit();
+        if (!words || inApp) { this._bubble?.destroy(); this._bubble = null; }
+        if (!words) return;
+        if (inApp) {
+            const text = (this._needSpace ? ' ' : '') + words;
+            try {
+                im.set_preedit_text(text, [...text].length, [...text].length, Clutter.PreeditResetMode.CLEAR);
+                this._partWin = win;
+                return;
+            } catch { /* the bubble instead */ }
+        }
+        if (!this._bubble) {
+            this._bubble = new St.Label({style_class: 'voice-type-words'});
+            Main.uiGroup.add_child(this._bubble);
+        }
+        const area = Main.layoutManager.primaryMonitor;
+        if (!area) return;
+        this._bubble.text = words.length > 90 ? `...${words.slice(-90)}` : words;
+        const [, width] = this._bubble.get_preferred_width(-1);
+        const [, height] = this._bubble.get_preferred_height(-1);
+        this._bubble.set_position(Math.round(area.x + Math.max(0, area.width - width) / 2),
+            Math.round(area.y + area.height - height - 90));
+    }
+
+    _clearPreedit() {
+        if (!this._partWin) return;
+        this._partWin = null;
+        try { Main.inputMethod.set_preedit_text(null, 0, 0, Clutter.PreeditResetMode.CLEAR); } catch { /* gone */ }
+    }
+
     _keyboard() {
         if (!this._vkbd) {
             const seat = Clutter.get_default_backend().get_default_seat();
@@ -554,11 +633,15 @@ class AuxMicIndicator extends PanelMenu.Button {
 
     destroy() {
         this._destroyed = true;
+        this._resume = false;
+        this._showPart('');
         this._waiting = [];
         this._clipBusy = false;
         this._endErase();
         this._endFlash();
         this._endHold();
+        if (this._settleId) GLib.source_remove(this._settleId);
+        this._settleId = 0;
         this._chooser?.destroy();
         this._chooser = null;
         this._releaseHotkey();

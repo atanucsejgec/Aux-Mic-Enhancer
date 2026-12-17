@@ -85,6 +85,16 @@ words ("press the enter key" types exactly that).
 - **Bengali, Hindi, Any language**: Google's Gemini Transcribe. Every phrase you speak is **sent to Google** over the internet.
   Google may use what free-tier keys send to improve its products (see its terms).
 
+Two switches in the same popup:
+
+- **Google Transcribe Live**: with the Google languages, the words appear while you speak (underlined until the phrase is
+  final), and the text is ready about 0.3 s after the pause instead of about 1 s. Apps that can't show unfinished text get it
+  in a bubble at the bottom of the screen. If the live connection fails, the phrase is sent the normal way.
+- **Keep listening**: voice typing no longer stops by itself after 1 minute without speech. The mic then stays open until you
+  press the key again.
+
+You can open the popup while dictating: dictation goes on with the new choice when you close it.
+
 Gemini needs your own API key (from [Google AI Studio](https://aistudio.google.com/apikey)). Without one the field for it is
 open in the popup; later, **Change key** opens it again. A new key is checked with Google before it replaces the old one. It is
 saved in `~/.config/voice-type-gemini.key`, readable only by you. Limits usually belong to the Google project, so a
@@ -129,7 +139,7 @@ stops dictation.
 
 | File | What |
 |---|---|
-| `voice-type` | the engine (Python 3, no extra packages). It cuts the audio at pauses, runs Whisper and prints `TEXT ...`, `KEY ...`, `UNDO`, `SUBMIT` and `ERROR ...` lines |
+| `voice-type` | the engine (Python 3, no extra packages). It cuts the audio at pauses, runs Whisper and prints `TEXT ...`, `KEY ...`, `UNDO`, `SUBMIT` and `ERROR ...` lines (and `PART ...` while a phrase is still being spoken, with Google Transcribe Live) |
 | `voice-type.conf.example` | settings, installed to `~/.config/voice-type.conf` |
 | `voice-type-words.example.txt` | your own words, installed to `~/.config/voice-type-words.txt` |
 | `voice-type-fixes.example.txt` | automatic corrections, installed to `~/.config/voice-type-fixes.txt` |

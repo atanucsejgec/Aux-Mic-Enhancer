@@ -5,9 +5,10 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import St from 'gi://St';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as ShellEntry from 'resource:///org/gnome/shell/ui/shellEntry.js';
-import {choices, parseMode, setting} from './modes.js';
+import {choices, modeFile, parseMode, parseSwitches, setting} from './modes.js';
 
 const config = name => GLib.build_filenamev([GLib.get_user_config_dir(), name]);
 const MODE_FILE = config('voice-type-mode');
@@ -31,7 +32,9 @@ class VoiceTypeChooser extends ModalDialog.ModalDialog {
         super._init({styleClass: 'voice-type-chooser', destroyOnClose: true});
         this._engine = engine;                       // path of the voice-type program
         this._conf = readText(CONF_FILE);
-        this._mode = parseMode(readText(MODE_FILE));
+        const saved = readText(MODE_FILE);
+        this._mode = parseMode(saved);
+        this._switches = parseSwitches(saved);
         this._wanted = null;                         // a Gemini language that waits for a key
         this._cancel = new Gio.Cancellable();
 
@@ -48,6 +51,10 @@ class VoiceTypeChooser extends ModalDialog.ModalDialog {
             box.add_child(button);
             if (row.mode === this._mode) this.setInitialKeyFocus(button);
         }
+
+        box.add_child(new St.Widget({style_class: 'voice-type-line', x_expand: true}));
+        box.add_child(this._switchRow('live', 'Google Transcribe Live', 'Google languages: words appear while you speak'));
+        box.add_child(this._switchRow('keepOn', 'Keep listening', 'never stop by itself after 1 minute'));
 
         // ---- Gemini API key
         const head = new St.BoxLayout({style_class: 'voice-type-key-head'});
@@ -91,19 +98,42 @@ class VoiceTypeChooser extends ModalDialog.ModalDialog {
         return button;
     }
 
+    _switchRow(name, title, detail) {
+        const line = new St.BoxLayout({x_expand: true});
+        const toggle = new PopupMenu.Switch(this._switches[name]);
+        toggle.y_align = Clutter.ActorAlign.CENTER;
+        const text = column({x_expand: true, y_align: Clutter.ActorAlign.CENTER});
+        text.add_child(new St.Label({text: title}));
+        text.add_child(new St.Label({text: detail, style_class: 'voice-type-detail'}));
+        line.add_child(text);
+        line.add_child(toggle);
+        const button = new St.Button({child: line, can_focus: true, x_expand: true, style_class: 'voice-type-row',
+            accessible_name: `${title}, ${detail}`});
+        button.connect('clicked', () => {
+            this._switches[name] = !this._switches[name];
+            if (this._write(this._mode)) toggle.state = this._switches[name];
+            else this._switches[name] = !this._switches[name];
+        });
+        return button;
+    }
+
+    _write(mode) {
+        try {
+            GLib.file_set_contents(MODE_FILE, modeFile(mode, this._switches));
+            return true;
+        } catch (e) {
+            this._status.text = `Could not save the choice: ${e.message}`;
+            return false;
+        }
+    }
+
     _choose(mode) {
         if (mode !== 'whisper' && !this._hasKey) {
             this._wanted = mode;
             this._openField('This language needs a Gemini API key. Paste it here:');
             return;
         }
-        try {
-            GLib.file_set_contents(MODE_FILE, `${mode}\n`);
-        } catch (e) {
-            this._status.text = `Could not save the choice: ${e.message}`;
-            return;
-        }
-        this.close();
+        if (this._write(mode)) this.close();
     }
 
     _showKeyState() {
