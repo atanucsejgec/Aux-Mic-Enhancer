@@ -65,7 +65,7 @@ By default it runs offline on your GPU with whisper.cpp, using the enhanced mic;
 The installer finds whisper.cpp automatically, or pass `--whisper-dir <folder>`. No whisper.cpp yet:
 `tools/setup-whisper.sh`.
 
-- Say **"new line"**, **"new paragraph"**, **"scratch that"** (deletes the last phrase), **"clear"** / **"clear two"** / **"clear all"** (deletes words), **"copy"** (copies the selected text), **"paste"** (types what you copied last) or **"enter"** / **"send"** / **"done"** (press the
+- Say **"new line"**, **"new paragraph"**, **"scratch that"** (deletes the last phrase), **"clear"** / **"clear two"** / **"clear all"** (deletes words: "clear two" any words, "clear all" only dictated text), **"undo"** / **"restore"** (puts back what was cleared last), **"select all"**, **"copy"** (copies the selected text), **"paste"** (types what you copied last) or **"enter"** / **"send"** / **"done"** (press the
   Enter key) on their own, after a short pause.
 - Put names and technical terms in `~/.config/voice-type-words.txt`, one per line, and they are spelled your way.
   A copy of the author's list is kept in `voice-type/my-words.txt`; `install.sh` uses it on a new computer (change it to your own words).

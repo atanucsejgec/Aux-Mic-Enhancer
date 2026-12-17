@@ -20,12 +20,13 @@ import St from 'gi://St';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Clutter from 'gi://Clutter';
+import IBus from 'gi://IBus';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
-import {takeBack} from './takeback.js';
+import {putBack, takeBack} from './takeback.js';
 import {hotkeys} from './modes.js';
 import {Chooser, CONF_FILE as VOICE_CONF, readText} from './chooser.js';
 
@@ -49,6 +50,8 @@ const EARLY_STOP_MS = 3000;   // longest wait for the engine's first line before
 const UNDO_DEPTH = 500;       // how many typed phrases "scratch that" and "clear all" can take back
 const ERASE_KEYS = 25;        // Backspaces sent at once when deleting a long text...
 const ERASE_PAUSE_MS = 20;    // ...and the pause between two such bursts, so that apps can keep up
+const SELECT_ALL_TERMINALS = /ptyxis|console|kgx/i;   // terminals where Ctrl+Shift+A selects all
+const ERASE_CHECK_MS = 150;  // after this time an app has removed the text it was asked to remove
 const PASTE_MAX = 20000;      // "paste" types at most this many characters of the copied text
 
 const Indicator = GObject.registerClass(
@@ -64,6 +67,7 @@ class AuxMicIndicator extends PanelMenu.Button {
         this._dictation = null;      // {proc, stdout, cancel, alive, stopWanted, stopTimer}
         this._dictState = null;      // 'busy' (wait) | 'listening' (speak now)
         this._needSpace = false;     // put a space before the next phrase
+        this._steps = [];            // what was deleted, newest last, for "undo"
         this._typed = [];            // what voice typing typed, newest last: {win, text, needSpace}
         this._eraseId = 0;           // timer while a long text is being deleted
         this._clipBusy = false;      // the clipboard is being read or set for "copy" / "paste"
@@ -100,6 +104,8 @@ class AuxMicIndicator extends PanelMenu.Button {
         // "scratch that" may only delete our own text: forget it as soon as another window gets the focus
         this._focusId = global.display.connect('notify::focus-window', () => {
             this._typed = [];
+            this._steps = [];
+            this._selectedIn = null;
             this._showPart('');
             this._endErase();        // never press Backspace in another window
         });
@@ -269,6 +275,8 @@ class AuxMicIndicator extends PanelMenu.Button {
         this._dictation = d;
         this._needSpace = false;
         this._typed = [];
+        this._steps = [];                // what was deleted, for "undo"
+        this._selectedIn = null;
         this._spokenWin = null;
         this._stopping = false;
         this._dictState = 'busy';       // until the engine says the mic is ready
@@ -344,9 +352,11 @@ class AuxMicIndicator extends PanelMenu.Button {
             this._showPart(msg);
         } else if (kind === 'TEXT' && msg) {
             this._showPart('');
+            const replaced = this._replaceSelection();
             const text = (this._needSpace ? ' ' : '') + msg;
             this._remember(text);
             this._typeText(text);
+            this._addReplaced(replaced, text);
             this._needSpace = true;
         } else if (kind === 'KEY') {
             // "new line" / "new paragraph": KEY enter|shift-enter [count]
@@ -354,20 +364,26 @@ class AuxMicIndicator extends PanelMenu.Button {
             const n = Math.min(Math.max(parseInt(count) || 1, 1), 4);
             if (key === 'enter' || key === 'shift-enter') {
                 this._remember('\n'.repeat(n));
-                this._press(Clutter.KEY_Return, n, key === 'shift-enter');
+                this._press(Clutter.KEY_Return, n, ...(key === 'shift-enter' ? [Clutter.KEY_Shift_L] : []));
                 this._needSpace = false;
             }
         } else if (kind === 'UNDO') {
             this._undo();
         } else if (kind === 'CLEAR') {
             this._clearWords(msg === 'all' ? 'all' : Math.max(parseInt(msg) || 1, 1));
+        } else if (kind === 'RESTORE') {
+            this._restore();
+        } else if (kind === 'SELECT') {
+            this._selectAll();
         } else if (kind === 'SUBMIT') {
             // "enter", "send" or "done" on its own: one real Enter key press (sends the chat message, runs the command).
             // Only into the window that had the focus when the word was spoken; otherwise nothing.
             const win = this._focusWindow();
             if (win && win === this._spokenWin) {
-                this._press(Clutter.KEY_Return, 1, false);
+                this._press(Clutter.KEY_Return, 1);
                 this._typed = [];        // it is sent: "scratch that" has nothing to take back
+                this._steps = [];
+                this._selectedIn = null;
                 this._needSpace = false;
             }
         } else if (kind === 'COPY') {
@@ -410,27 +426,248 @@ class AuxMicIndicator extends PanelMenu.Button {
     }
 
     _remember(text) {
-        this._typed.push({win: this._focusWindow(), text, needSpace: this._needSpace});
+        const at = (this._selection()?.left ?? this._textBefore())?.length;
+        this._selectedIn = null;
+        for (const step of this._steps) if (step.win === this._focusWindow()) step.closed = true;
+        this._typed.push({win: this._focusWindow(), text, needSpace: this._needSpace, at});
         if (this._typed.length > UNDO_DEPTH) this._typed.shift();
+    }
+
+    /** The text before the cursor, or null if the app doesn't tell (terminals, X11 apps) or text is selected. */
+    _textBefore() {
+        const im = Main.inputMethod;
+        if (!im?.currentFocus || typeof im._surroundingText !== 'string') return null;
+        if (im._surroundingTextCursor !== im._surroundingTextAnchor) return null;
+        return [...im._surroundingText].slice(0, im._surroundingTextCursor).join('');
     }
 
     _undo() {
         // "scratch that": delete the last phrase (or new line) voice typing put there. Only our own
         // text, and only while the same window still has the focus; otherwise do nothing.
-        const last = this._typed.pop();
-        if (!last) return;
-        if (!last.win || last.win !== this._focusWindow()) { this._typed = []; return; }
-        this._needSpace = last.needSpace;
-        this._erase([...last.text].length);
+        this._takeBack('last');
     }
 
     _clearWords(count) {
-        // "clear", "clear two", "clear all": delete the last words voice typing typed into this window.
-        const {chars, rest, needSpace} = takeBack(this._typed, this._focusWindow(), count);
-        if (!chars) return;
+        // "clear", "clear two": the last words before the cursor, dictated or typed by hand, in the window
+        // that had the focus when it was said. "clear all": only what voice typing typed into this window.
+        if (count !== 'all' && this._focusWindow() !== this._spokenWin) return;
+        this._takeBack(count);
+    }
+
+    /** The selected text: {left: the text before it, text, whole: is that all of it?}, or null if nothing is selected or the app doesn't tell. */
+    _selection() {
+        const im = Main.inputMethod;
+        if (!im?.currentFocus || typeof im._surroundingText !== 'string') return null;
+        const start = Math.min(im._surroundingTextCursor, im._surroundingTextAnchor);
+        if (im._surroundingTextCursor === im._surroundingTextAnchor) return null;
+        const all = [...im._surroundingText];
+        const end = Math.max(im._surroundingTextCursor, im._surroundingTextAnchor);
+        // apps tell at most about 4000 bytes around the cursor
+        return {left: all.slice(0, start).join(''), text: all.slice(start, end).join(''), whole: all.length < 1000};
+    }
+
+    /** Is the focused window a terminal? */
+    _inTerminal() {
+        const im = Main.inputMethod;
+        return !!im?.currentFocus && im._purpose === IBus.InputPurpose.TERMINAL;
+    }
+
+    _selectAll() {
+        // "select all": Ctrl+A, in a terminal Ctrl+Shift+A (there Ctrl+A moves the cursor to the start of the line)
+        const win = this._focusWindow();
+        if (!win || win !== this._spokenWin) return;
+        const terminal = this._inTerminal();
+        if (terminal && !SELECT_ALL_TERMINALS.test(win.get_wm_class() ?? '')) {
+            Main.notify('Voice typing', '"Select all" does not work in this terminal.');
+            return;
+        }
+        this._press(Clutter.KEY_a, 1, Clutter.KEY_Control_L, ...(terminal ? [Clutter.KEY_Shift_L] : []));
+        this._selectedIn = null;
+        this._pause(() => {              // until the app has told that its text is selected
+            if (!terminal) this._selectedIn = {win, place: this._place()};
+        });
+    }
+
+    /** Where the cursor is, as far as the app tells. */
+    _place() {
+        const im = Main.inputMethod;
+        return `${im?._surroundingTextCursor} ${im?._surroundingTextAnchor} ${im?._surroundingText}`;
+    }
+
+    /** Is the text still selected after our own "select all"? Some apps never tell that text is selected. */
+    _stillSelected() {
+        const s = this._selectedIn;
+        return !!s && s.win === this._focusWindow() && s.place === this._place();
+    }
+
+    /** Let the next lines of the engine wait until the app has done what it was asked. */
+    _pause(then = null) {
+        this._eraseId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ERASE_CHECK_MS, () => {
+            this._eraseId = 0;
+            then?.();
+            if (!this._eraseId) this._flushWaiting();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _takeBack(what) {
+        const win = this._focusWindow();
+        const selection = this._selection();
+        const selected = selection || this._stillSelected();
+        this._selectedIn = null;
+        if (selected && typeof what === 'number') {
+            this._clearSelection(win, selection);
+            return;
+        }
+        if (selected) {                  // "clear all" must not delete selected text that was typed by hand
+            this._press(Clutter.KEY_Right, 1);
+            this._pause(() => this._takeBack(what));
+            return;
+        }
+        let before = this._textBefore();
+        // some web editors always report an empty text
+        if (before === '' && this._typed.some(e => e.win === win)) before = null;
+        const typed = this._typed, space = this._needSpace;
+        const {chars, retype, words, removed, rest, needSpace} = takeBack(typed, win, what, before);
         this._typed = rest;
-        this._needSpace = needSpace;
-        this._erase(chars);
+        if (needSpace !== null) this._needSpace = needSpace;
+        const step = {win, typed, space, left: rest.length, removed, before, after: null};
+        if (words) {
+            // A terminal deletes a word with Ctrl+W, everything else with Ctrl+Backspace. What it was is not
+            // known, so "undo" asks for it back: Ctrl+Y (the shell keeps it), everywhere else Ctrl+Z.
+            const terminal = this._inTerminal();
+            const last = this._steps.at(-1);
+            this._press(terminal ? Clutter.KEY_w : Clutter.KEY_BackSpace, words, Clutter.KEY_Control_L);
+            if (terminal && last?.key === Clutter.KEY_y && last.win === win && last.left === typed.length && !last.closed) {
+                last.left = rest.length;     // the shell joins words deleted one after the other
+                return;
+            }
+            // it only gives back the newest
+            this._steps = this._steps.filter(s => s.win !== win || s.key !== Clutter.KEY_y);
+            this._addStep({...step, key: terminal ? Clutter.KEY_y : Clutter.KEY_z});
+        } else if (chars) {
+            if (before !== null) {
+                step.after = before.slice(0, before.length - [...before].slice(-chars).join('').length) + retype;
+                this._addStep(step);
+                this._eraseExactly(chars, before, retype);
+            } else {
+                this._addStep(step);
+                this._erase(chars);
+            }
+        }
+    }
+
+    /** A phrase is about to replace the selected text. Returns the step for "undo", or null if nothing is selected. */
+    _replaceSelection() {
+        const selection = this._selection();
+        if (!selection && !this._stillSelected()) return null;
+        const step = this._forgetSelected(this._focusWindow(), selection);
+        // GTK apps don't tell that text is selected, and undo typing over it in two steps: the new words, the old text
+        return {...step, times: selection ? 1 : 2};
+    }
+
+    _clearSelection(win, selection) {
+        // "clear" while text is selected deletes that text
+        this._addStep(this._forgetSelected(win, selection));
+        this._press(Clutter.KEY_BackSpace, 1);
+        this._pause();
+    }
+
+    _forgetSelected(win, selection) {
+        // Returns the step for "undo". If the app didn't tell all of the selected text, "undo" lets the app
+        // bring it back (Ctrl+Z).
+        const left = selection?.left ?? '';
+        const typed = this._typed, space = this._needSpace;
+        this._typed = typed.filter(e => e.win !== win || e.at !== undefined && e.at + e.text.length <= left.length);
+        this._needSpace = left !== '' && !/\s$/.test(left);
+        const step = {win, typed, space, left: this._typed.length};
+        if (selection?.whole) return {...step, removed: selection.text, before: left + selection.text, after: left};
+        return {...step, removed: '', before: null, after: null, key: Clutter.KEY_z};
+    }
+
+    _addReplaced(step, text) {
+        if (!step) return;
+        this._addStep({...step, left: this._typed.length, after: step.after === null ? null : step.after + text});
+    }
+
+    _addStep(step) {
+        this._endAppUndo(step.win);
+        this._steps.push(step);
+        if (this._steps.length > UNDO_DEPTH) this._steps.shift();
+    }
+
+    /** The text is changed again: from now on Ctrl+Z in this window would take back that change instead. */
+    _endAppUndo(win) {
+        for (const s of this._steps) if (s.win === win && s.key === Clutter.KEY_z) s.closed = true;
+    }
+
+    _restore() {
+        // "undo", "restore": put back what "clear", "clear all" or "scratch that" deleted last in this window
+        const win = this._focusWindow();
+        if (!win || win !== this._spokenWin) return;
+        const step = this._steps.findLast(s => s.win === win);
+        if (!step) {
+            Main.notify('Voice typing', 'Nothing to restore: nothing was cleared here.');
+            return;
+        }
+        const same = this._typed.length === step.left && !step.closed;
+        if (step.key === Clutter.KEY_z && !same) {
+            // Ctrl+Z would now take back something newer
+            this._steps = this._steps.filter(s => s !== step);
+            Main.notify('Voice typing', 'Cannot restore it any more: the text was changed since. Try Ctrl+Z.');
+            return;
+        }
+        this._steps = this._steps.filter(s => s !== step);
+        if (!step.key) this._endAppUndo(win);
+        this._selectedIn = null;
+        if (step.key) {
+            this._press(step.key, step.times ?? 1, Clutter.KEY_Control_L);
+            if (same) {
+                this._typed = step.typed;
+                this._needSpace = step.space;
+            } else {
+                this._needSpace = true;
+            }
+            this._pause();
+            return;
+        }
+        const now = step.before === null ? null : this._textBefore();
+        const {chars, text, exact} = putBack(step, same, now, this._needSpace);
+        if (exact) {
+            this._typed = step.typed;
+            this._needSpace = step.space;
+        } else {
+            this._remember(text);
+            this._needSpace = !/\s$/.test(text);
+        }
+        if (chars) {
+            this._eraseExactly(chars, now, text);
+        } else {
+            this._typeText(text);
+            this._pause();
+        }
+    }
+
+    _eraseExactly(chars, before, retype) {
+        // Ask the app to remove the text. One Backspace can be more than one character (Bengali, Hindi).
+        // Apps that don't do it get the Backspaces after all.
+        try {
+            Main.inputMethod.delete_surrounding(-chars, chars);
+        } catch {
+            this._erase(chars, retype);
+            return;
+        }
+        this._eraseId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ERASE_CHECK_MS, () => {
+            this._eraseId = 0;
+            if (this._textBefore() === before) {
+                this._erase(chars, retype);
+                if (this._eraseId) return GLib.SOURCE_REMOVE;
+            } else if (retype) {
+                this._typeText(retype);
+            }
+            this._flushWaiting();
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _copy() {
@@ -466,27 +703,32 @@ class AuxMicIndicator extends PanelMenu.Button {
                     text = text.slice(0, PASTE_MAX);
                     Main.notify('Voice typing', `Only the first ${PASTE_MAX} characters of the copied text were pasted.`);
                 }
+                const replaced = this._replaceSelection();
                 if (this._needSpace && !/^\s/.test(text)) text = ' ' + text;
                 this._remember(text);
                 this._typeText(text);
                 this._needSpace = !/\s$/.test(text);
+                this._addReplaced(replaced, text);
             }
             this._flushWaiting();
         });
     }
 
-    _erase(chars) {
+    _erase(chars, retype = '') {
         const burst = () => {
             const n = Math.min(chars, ERASE_KEYS);
-            this._press(Clutter.KEY_BackSpace, n, false);
+            this._press(Clutter.KEY_BackSpace, n);
             chars -= n;
         };
         burst();
-        if (!chars) return;
+        if (!chars && !retype) return;
         this._eraseId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ERASE_PAUSE_MS, () => {
-            burst();
-            if (chars) return GLib.SOURCE_CONTINUE;
+            if (chars) {
+                burst();
+                return GLib.SOURCE_CONTINUE;
+            }
             this._eraseId = 0;
+            if (retype) this._typeText(retype);
             this._flushWaiting();
             return GLib.SOURCE_REMOVE;
         });
@@ -549,15 +791,15 @@ class AuxMicIndicator extends PanelMenu.Button {
         return this._vkbd;
     }
 
-    _press(keyval, times, shift) {
+    _press(keyval, times, ...modifiers) {
         const kbd = this._keyboard();
         let t = GLib.get_monotonic_time();
-        if (shift) kbd.notify_keyval(t++, Clutter.KEY_Shift_L, Clutter.KeyState.PRESSED);
+        for (const m of modifiers) kbd.notify_keyval(t++, m, Clutter.KeyState.PRESSED);
         for (let i = 0; i < times; i++) {
             kbd.notify_keyval(t++, keyval, Clutter.KeyState.PRESSED);
             kbd.notify_keyval(t++, keyval, Clutter.KeyState.RELEASED);
         }
-        if (shift) kbd.notify_keyval(t++, Clutter.KEY_Shift_L, Clutter.KeyState.RELEASED);
+        for (const m of modifiers.reverse()) kbd.notify_keyval(t++, m, Clutter.KeyState.RELEASED);
     }
 
     _typeText(text) {

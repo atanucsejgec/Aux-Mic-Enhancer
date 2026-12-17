@@ -131,6 +131,14 @@ class Commands(unittest.TestCase):
         for t in ("Copy the link.", "a hard copy", "Copy and paste."):
             self.assertIsNone(vt.command_for(t), t)
 
+    def test_undo_and_select_all(self):
+        for t in ("Undo.", "undo", "Undo that.", "Restore.", "Restore it."):
+            self.assertEqual(vt.command_for(t), "restore", t)
+        for t in ("Select all.", "select all", "Select everything."):
+            self.assertEqual(vt.command_for(t), "select", t)
+        for t in ("Undo the last change.", "Restore the backup.", "Select all the files.", "Select."):
+            self.assertIsNone(vt.command_for(t), t)
+
     def test_paste(self):
         for t in ("Paste.", "paste", "Paste that.", "Paste it.", "Paste here."):
             self.assertEqual(vt.command_for(t), "paste", t)
@@ -158,44 +166,94 @@ class Commands(unittest.TestCase):
 @unittest.skipUnless(shutil.which("gjs") or shutil.which("node"), "needs gjs or node")
 class TakeBack(unittest.TestCase):
     """takeback.js: which characters the extension deletes for "clear"."""
-    def take(self, entries, count, win="w"):
+    def take(self, entries, what, before=None, win="w"):
+        """(characters deleted, what stays of the dictated text, space before the next phrase?, words, typed again)"""
         with open(os.path.join(REPO, "gnome-extension", "aux-mic-enhance@local", "takeback.js")) as f:
             js = f.read().replace("export function", "function")
         show = "console.log" if shutil.which("node") else "print"
-        js += f"\n{show}(JSON.stringify(takeBack({json.dumps(entries)}, {json.dumps(win)}, {json.dumps(count)})));"
+        js += f"\n{show}(JSON.stringify(takeBack({json.dumps(entries)}, {json.dumps(win)}, {json.dumps(what)}, {json.dumps(before)})));"
         cmd = ["node", "-e", js] if shutil.which("node") else ["gjs", "-c", js]
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
         self.assertEqual(p.returncode, 0, p.stderr)
         r = json.loads(p.stdout)
-        return r["chars"], "".join(e["text"] for e in r["rest"]), r["needSpace"]
+        return r["chars"], "".join(e["text"] for e in r["rest"]), r["needSpace"], r["words"], r["retype"]
 
     @staticmethod
-    def e(text, space=True, win="w"):
-        return {"win": win, "text": text, "needSpace": space}
+    def e(text, space=True, win="w", **more):
+        return {"win": win, "text": text, "needSpace": space, **more}
 
-    def test_words(self):
+    def test_words_dictated_or_typed_by_hand(self):
         two = [self.e("Hello there.", False), self.e(" How are you?")]
-        self.assertEqual(self.take(two, 1), (5, "Hello there. How are", True))
-        self.assertEqual(self.take(two, 2), (9, "Hello there. How", True))
-        self.assertEqual(self.take(two, 3), (13, "Hello there.", True))
-        self.assertEqual(self.take(two, 4), (20, "Hello", True))
-        self.assertEqual(self.take(two, 99), (25, "", False))
-        self.assertEqual(self.take(two, "all"), (25, "", False))
+        full = "Hello there. How are you?"
+        self.assertEqual(self.take(two, 1, full), (5, "Hello there. How are", True, 0, ""))
+        self.assertEqual(self.take(two, 3, full), (13, "Hello there.", True, 0, ""))
+        self.assertEqual(self.take(two, 99, full), (25, "", False, 0, ""))
+        self.assertEqual(self.take(two, 1, full + " by hand"), (5, full, True, 0, ""))
+        self.assertEqual(self.take(two, 3, full + " by hand"), (13, "Hello there. How are", True, 0, ""))
+        self.assertEqual(self.take([], 2, "only typed by hand"), (8, "", True, 0, ""))
+        self.assertEqual(self.take([], 1, "one\ntwo"), (3, "", False, 0, ""))
+        self.assertEqual(self.take([], 1, ""), (0, "", False, 0, ""))
+        self.assertEqual(self.take([], 1, "hi \U0001F600")[0], 2)
 
-    def test_new_lines(self):
-        t = [self.e("One", False), self.e("\n"), self.e("two", False)]
-        self.assertEqual(self.take(t, 1), (3, "One\n", False))
-        self.assertEqual(self.take(t, 2), (7, "", False))
-        self.assertEqual(self.take(t[:2], 1), (4, "", False))
-        self.assertEqual(self.take(t, "all"), (7, "", False))
+    def test_clear_all_takes_only_dictated_text(self):
+        two = [self.e("Hello there.", False), self.e(" How are you?")]
+        full = "Hello there. How are you?"
+        self.assertEqual(self.take(two, "all", full), (25, "", False, 0, ""))
+        self.assertEqual(self.take(two, "all", "Dear all, " + full), (25, "", False, 0, ""))
+        self.assertEqual(self.take(two, "all", "Dear " + full + " by hand"), (33, "", True, 0, "by hand"))
+        self.assertEqual(self.take(two, "all", "Hello there. and How are you?!"), (30, "", True, 0, "and!"))
+        self.assertEqual(self.take(two, "all", "everything was changed"), (0, "", None, 0, ""))
+        self.assertEqual(self.take([], "all", "typed by hand"), (0, "", None, 0, ""))
 
-    def test_only_this_window_and_our_own_text(self):
+    def test_same_words_typed_by_hand_stay(self):
+        yes = [self.e("Yes", False, at=0)]
+        self.assertEqual(self.take(yes, "all", "Yes and Yes"), (11, "", True, 0, "and Yes"))
+
+    def test_scratch_that(self):
+        two = [self.e("One.", False), self.e(" Two.")]
+        self.assertEqual(self.take(two, "last", "One. Two."), (5, "One.", True, 0, ""))
+        self.assertEqual(self.take(two, "last", "One. Two. hand"), (10, "One.", True, 0, " hand"))
+        self.assertEqual(self.take(two, "last"), (5, "One.", True, 0, ""))
+
+    def test_app_does_not_tell_its_text(self):
+        two = [self.e("Hello there.", False), self.e(" How are you?")]
+        self.assertEqual(self.take(two, 2), (0, "Hello there. How ", False, 2, ""))
+        self.assertEqual(self.take([], 2), (0, "", False, 2, ""))
+        self.assertEqual(self.take(two, "all"), (25, "", False, 0, ""))
+
+    def put_back(self, before, after, removed, now, same=True, space=True):
+        with open(os.path.join(REPO, "gnome-extension", "aux-mic-enhance@local", "takeback.js")) as f:
+            js = f.read().replace("export function", "function")
+        show = "console.log" if shutil.which("node") else "print"
+        step = {"before": before, "after": after, "removed": removed}
+        js += f"\n{show}(JSON.stringify(putBack({', '.join(json.dumps(x) for x in (step, same, now, space))})));"
+        cmd = ["node", "-e", js] if shutil.which("node") else ["gjs", "-c", js]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        return r["chars"], r["text"], r["exact"]
+
+    def test_put_back(self):
+        self.assertEqual(self.put_back("one two three", "one", " two three", "one"), (0, " two three", True))
+        # the hand-typed words between the dictated ones go back to their place
+        self.assertEqual(self.put_back("Dear how are you thanks", "Dear thanks", "how are you", "Dear thanks"),
+                         (6, "how are you thanks", True))
+        # something was written since: the words are added at the cursor
+        self.assertEqual(self.put_back("one two", "one", " two", "one more"), (0, " two", False))
+        self.assertEqual(self.put_back("one two", "one", " two", "one more "), (0, "two", False))
+        self.assertEqual(self.put_back("one two", "", "one two", "new"), (0, " one two", False))
+        # an emoji is never cut in half
+        self.assertEqual(self.put_back("\U0001F600", "\U0001F601", "", "\U0001F601"), (1, "\U0001F600", True))
+        # an app that does not tell its text
+        self.assertEqual(self.put_back(None, None, " two", None), (0, " two", True))
+        self.assertEqual(self.put_back(None, None, " two", None, same=False, space=False), (0, "two", False))
+
+    def test_only_this_window(self):
         t = [self.e("secret", False, "other"), self.e("mine", False)]
-        self.assertEqual(self.take(t, "all"), (4, "secret", False))
-        self.assertEqual(self.take(t, 5), (4, "secret", False))
-        self.assertEqual(self.take(t, 1, "third")[0], 0)
-        self.assertEqual(self.take([], 1)[0], 0)
-        self.assertEqual(self.take([self.e("hi \U0001F600", False)], 1), (2, "hi", True))
+        self.assertEqual(self.take(t, "all")[:2], (4, "secret"))
+        self.assertEqual(self.take(t, "all", None, "third")[:2], (0, "secretmine"))
+        self.assertEqual(self.take(t, 5, "mine")[:2], (4, "secret"))
+        self.assertEqual(self.take(t, 1, None, None)[3], 0)
 
 
 class Fixes(unittest.TestCase):
@@ -678,7 +736,8 @@ class Engine(unittest.TestCase):
                             ("Scratch that.", "UNDO"), ("Enter.", "SUBMIT"),
                             ("Clear.", "CLEAR 1"), ("Clear two.", "CLEAR 2"), ("Clear all.", "CLEAR all"),
                             ("Send.", "SUBMIT"), ("Done.", "SUBMIT"), ("Paste.", "PASTE"), ("Paste that.", "PASTE"),
-                            ("Copy.", "COPY"), ("Copy that.", "COPY")):
+                            ("Copy.", "COPY"), ("Copy that.", "COPY"),
+                            ("Undo.", "RESTORE"), ("Restore.", "RESTORE"), ("Select all.", "SELECT")):
             code, out = self.run_file(self.SPOKEN, STUB_HEARS=hears)
             self.assertEqual([l for l in out if not l.startswith("STATUS")], [line], hears)
         code, out = self.run_file(self.SPOKEN, STUB_HEARS="New line.", VOICE_NEWLINE_KEY="enter")

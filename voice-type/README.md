@@ -61,16 +61,25 @@ words ("press the enter key" types exactly that).
 | "new line" | a new line. Sent as Shift+Enter, so chat apps (WhatsApp, Slack, Teams, most AI chats) start a new line instead of sending the message |
 | "new paragraph" | two new lines |
 | "scratch that" | deletes the last phrase voice typing typed (say it again for the one before). It never deletes anything if you clicked into another window since |
-| "clear" | deletes the last word. "clear two", "clear three" ... (up to 50) deletes that many words |
+| "clear" | deletes the last word before the cursor, dictated **or typed by hand**. "clear two", "clear three" ... (up to 50) deletes that many words |
+| "undo" or "restore" | puts back what "clear", "clear all" or "scratch that" deleted last in this window. Say it again for the one before. If you wrote something since, the words are added at the cursor |
+| "select all" | selects all the text, like Ctrl+A. Then "copy" copies it, "clear" deletes it ("undo" brings it back), and the next phrase replaces it |
 | "copy" | copies the text you selected (also "copy that"), like Ctrl+C. It also works in a terminal, and never stops the running program there |
 | "paste" | types the text you copied last (also "paste that"). Copied pictures or files: nothing. "scratch that" takes it back |
-| "clear all" | deletes everything voice typing typed into this window since you started it. Text you typed yourself stays. After "enter", or a click into another window, there is nothing left to clear |
+| "clear all" | deletes only what voice typing typed into this window since you started it. Text you typed yourself stays, also when it comes after the dictated text (not in terminals, see below). After "enter", or a click into another window, there is nothing left to clear |
 | "enter", "send" or "done" | presses the real Enter key once: sends the chat message, submits the form, runs the command in a terminal |
 
 - "enter" ("send" and "done" work the same) is deliberately strict, because it can send something: the word must be clearly spoken (not a click or
   a breath that Whisper guessed as "enter"), "enter, enter" does nothing special, and the window that had the focus
   when you said it must still have the focus. After "enter", "scratch that" deletes nothing. "paste" is not strict, like "clear": it sends nothing, and "scratch that" takes it back.
-- "clear" and "scratch that" press Backspace, so keep the cursor at the end of the dictated text.
+- "clear" deletes before the cursor, so keep the cursor at the end of the text.
+- Terminals and some apps don't tell what is written in them. There "clear two" presses the key that deletes a word (Ctrl+W in a
+  terminal, else Ctrl+Backspace), and "clear all" and "scratch that" press Backspace once for each dictated character. If you
+  typed something after the dictated text there, remove that first ("clear"), or "clear all" deletes it instead.
+- "undo" in a terminal presses Ctrl+Y, with which the shell gives back the words it deleted last. Where an app doesn't tell its
+  text, or a long text was selected, it presses Ctrl+Z, and only if nothing was dictated since. "undo" has nothing to bring back
+  after "enter", after a click into another window, or after voice typing was started again.
+- "select all" in a terminal works in Ptyxis and GNOME Console, and selects what the terminal shows, for "copy".
 - Where "new line" **does** still send or run: terminals (Shift+Enter is the same as Enter there) and the few apps
   that send on Shift+Enter. In a search box or a one-line form field Shift+Enter may submit or do nothing.
 - Prefer plain Enter for "new line"? `VOICE_NEWLINE_KEY=enter`. No commands at all: `VOICE_COMMANDS=0`.

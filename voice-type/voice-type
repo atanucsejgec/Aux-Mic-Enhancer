@@ -11,6 +11,8 @@ whisper.cpp on the GPU (or, if you choose it, with Google's Gemini) and prints o
     KEY <enter|shift-enter> [count]     press this key ("new line", "new paragraph")
     UNDO                     delete the last thing that was typed ("scratch that")
     CLEAR <count|all>        delete the last words, or everything that was typed ("clear", "clear two", "clear all")
+    RESTORE                  put back what UNDO or CLEAR deleted last ("undo", "restore")
+    SELECT                   select all the text ("select all")
     SUBMIT                   press the real Enter key once ("enter", "send" or "done")
     COPY                     copy the selected text ("copy")
     PASTE                    type what was copied last ("paste")
@@ -402,6 +404,9 @@ COMMANDS = {
     "new line": "line", "newline": "line", "next line": "line",
     "new paragraph": "paragraph", "next paragraph": "paragraph",
     "scratch that": "undo",
+    "undo": "restore", "undo that": "restore", "undo it": "restore",                      # what was cleared last
+    "restore": "restore", "restore that": "restore", "restore it": "restore",
+    "select all": "select", "select everything": "select", "select all text": "select", "select all the text": "select",
     "enter": "submit", "send": "submit", "done": "submit",     # the real Enter key: sends the chat message, runs the command line
     "copy": "copy", "copy that": "copy", "copy it": "copy", "copy this": "copy",          # the selected text
     "paste": "paste", "paste that": "paste", "paste it": "paste", "paste here": "paste",   # what was copied last
@@ -839,6 +844,7 @@ class Transcriber(threading.Thread):
         self.fixes = load_fixes(cfg.get("VOICE_FIXES_FILE", ""))
         self.beam = max(1, min(8, int(number(cfg, "VOICE_BEAM", default_beam(cfg)))))     # whisper.cpp allows at most 8
         self.history = []                                # what was typed, newest last (for the hint and "scratch that")
+        self.cleared = []                # the history before each "clear", for "undo"
         self.commands = cfg["VOICE_COMMANDS"] == "1"
         self.need_voice = cfg["VOICE_NEED_VOICE"] == "1"
         self.newline = "enter" if cfg["VOICE_NEWLINE_KEY"].lower().replace("_", "-") == "enter" else "shift-enter"
@@ -1128,17 +1134,26 @@ class Transcriber(threading.Thread):
                     elif kind == "submit":
                         say("SUBMIT")
                         self.history.clear()             # sent: nothing left to scratch or to continue from
+                        self.cleared.clear()
                     elif kind == "copy":
                         say("COPY")                      # types nothing: nothing to remember
+                    elif kind == "select":
+                        say("SELECT")
+                    elif kind == "restore":
+                        say("RESTORE")
+                        if self.cleared:
+                            self.history = self.cleared.pop()
                     elif kind == "paste":
                         say("PASTE")
                         self.history.append("")          # the engine does not know the copied text
                     elif kind.startswith("clear "):
                         count = kind.split()[1]
                         say("CLEAR", count)
+                        self.cleared.append(list(self.history))
                         self.history = clear_history(self.history, count)
                     elif kind == "undo":
                         say("UNDO")
+                        self.cleared.append(list(self.history))
                         if self.history:
                             self.history.pop()
                     else:
