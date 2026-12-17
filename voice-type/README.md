@@ -77,6 +77,23 @@ words ("press the enter key" types exactly that).
 - Known mishearing: in tests with synthetic voices, "enter" in a Scottish accent came out as "Intel." (typed as
   text, no key press) and "scratch that" from the synthesiser as "Scratch hot". Only the exact phrases trigger.
 
+## Bengali, Hindi and other languages (Google Gemini)
+
+**Hold** the voice typing key for half a second (or right-click the mic icon) to open a popup:
+
+- **English**: Whisper, on this computer. Nothing leaves it.
+- **Bengali, Hindi, Any language**: Google's Gemini Transcribe. Every phrase you speak is **sent to Google** over the internet.
+  Google may use what free-tier keys send to improve its products (see its terms).
+
+Gemini needs your own API key (from [Google AI Studio](https://aistudio.google.com/apikey)). Without one the field for it is
+open in the popup; later, **Change key** opens it again. A new key is checked with Google before it replaces the old one. It is
+saved in `~/.config/voice-type-gemini.key`, readable only by you. Limits usually belong to the Google project, so a
+second key of the same project does not raise them.
+
+Other languages: `VOICE_GEMINI_LANGS=bn-IN,hi-IN,ta-IN` in `~/.config/voice-type.conf`. Your own words, corrections
+and spoken commands (in English) work with Gemini too. Holding the key needs a recent GNOME; where it is not supported, use
+the right click. The installer sets up the key only together with whisper.cpp, so install that first.
+
 ## Your own words
 
 Whisper guesses the spelling of names and technical terms. Put yours in `~/.config/voice-type-words.txt`, one per
@@ -92,6 +109,19 @@ Quorvex
 Keep the list short: about 400 characters are used. If Whisper only repeats the hint (it can do that on noise), the
 phrase is transcribed again without the hint. `VOICE_PROMPT=0` switches hints off.
 
+## Automatic corrections
+
+If Whisper keeps typing the same thing wrong, put it in `~/.config/voice-type-fixes.txt` as `wrong = right`:
+
+```
+get hub = GitHub
+pipe wire = PipeWire
+```
+
+Your own words are only a hint; a correction is always applied. Capitals don't matter on the left side, only whole words
+are changed, and the right side is typed exactly as written. Corrections also work for the spoken commands
+(`scratch hot = scratch that`). Don't put ordinary words on the left, or they change every time you say them.
+
 Top-bar icon while dictating: **orange** = wait (getting ready, or finishing after you stop), a short **red** flash = speak now. After the flash it looks normal while it keeps listening. Clicking the icon also
 stops dictation.
 
@@ -102,6 +132,7 @@ stops dictation.
 | `voice-type` | the engine (Python 3, no extra packages). It cuts the audio at pauses, runs Whisper and prints `TEXT ...`, `KEY ...`, `UNDO`, `SUBMIT` and `ERROR ...` lines |
 | `voice-type.conf.example` | settings, installed to `~/.config/voice-type.conf` |
 | `voice-type-words.example.txt` | your own words, installed to `~/.config/voice-type-words.txt` |
+| `voice-type-fixes.example.txt` | automatic corrections, installed to `~/.config/voice-type-fixes.txt` |
 | `../gnome-extension/.../extension.js` | catches Page Up, runs the engine, types the text and presses the keys |
 | `../tests/test_voice_type.py` | tests of the engine with stand-in programs (no GPU or mic needed) |
 
@@ -115,12 +146,16 @@ Try the engine alone in a terminal: `voice-type` (speak, then press Ctrl+C). Tes
 | `WHISPER_DIR` | found by `install.sh` | folder with `bin/whisper-cli` and `models/ggml-*.bin` |
 | `WHISPER_DEVICE` | `0` (the installer picks the separate graphics card) | GPU number for whisper.cpp (Vulkan), listed by `./install.sh --check`; `cpu` = no GPU |
 | `VOICE_LANG` | `en` | `hi`, `bn`, ... or `auto` |
+| `VOICE_KEY` | `Page_Up` | voice typing key: `Page_Up` or `Page_Down` (the screen text key is then the other one). Log out and in after a change |
+| `VOICE_GEMINI_LANGS` | `bn-IN,hi-IN` | languages in the popup that use Google Gemini |
 | `VOICE_PAUSE_MS` | `700` | pause length that ends a phrase; raise it if sentences get cut |
 | `VOICE_MIN_PEAK_DB` | `-45` | a phrase must reach this loudness, else it's noise. Lower it (e.g. `-48`) if quiet speech is ignored |
 | `VOICE_MIN_SPEECH_MS` | `300` | minimum voiced sound in a phrase |
 | `VOICE_IDLE_STOP_S` | `60` | stop by itself after this many seconds with **no words typed**; `0` = never |
 | `VOICE_MIC_LINGER_S` | `0` | keep the mic open this many seconds after dictation; `0` = close at once |
 | `VOICE_WORDS_FILE` | `~/.config/voice-type-words.txt` | your own words, one per line |
+| `VOICE_FIXES_FILE` | `~/.config/voice-type-fixes.txt` | automatic corrections, `wrong = right` |
+| `VOICE_BEAM` | `5` (`1` with `WHISPER_DEVICE=cpu`) | how many possible sentences Whisper compares (beam search, 1-8). `1` = quick mode. With large-v3 on an RTX 3050 Ti, 5 took 0.1-0.4 s longer per phrase and 240 MB more GPU memory. If the GPU memory is full, the quick mode is used by itself |
 | `VOICE_PROMPT` | `1` | give Whisper your words and the previous phrase as a hint |
 | `VOICE_COMMANDS` | `1` | spoken commands ("new line", "new paragraph", "scratch that", "clear", "copy", "paste", "enter", "send", "done") |
 | `VOICE_NEWLINE_KEY` | `shift-enter` | key for "new line": `shift-enter` or `enter` |

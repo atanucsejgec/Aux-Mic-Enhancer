@@ -198,6 +198,40 @@ class TakeBack(unittest.TestCase):
         self.assertEqual(self.take([self.e("hi \U0001F600", False)], 1), (2, "hi", True))
 
 
+class Fixes(unittest.TestCase):
+    def fixes(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "f.txt")
+            with open(p, "w") as f:
+                f.write(text)
+            return vt.load_fixes(p)
+
+    def test_whole_words_any_capitals(self):
+        f = self.fixes("# mine\nget hub = GitHub\npipe wire=PipeWire   # sound\n")
+        for heard, typed in (("Push it to get hub.", "Push it to GitHub."), ("Get Hub is down", "GitHub is down"),
+                             ("the get-hub page, pipe  wire", "the GitHub page, PipeWire"),
+                             ("I get hubs and widget hub", "I get hubs and widget hub")):
+            self.assertEqual(vt.apply_fixes(heard, f), typed)
+
+    def test_longest_first_and_only_once(self):
+        f = self.fixes("cloud = Claude\ncloud code = Claude Code\nclaude = X\n")
+        self.assertEqual(vt.apply_fixes("Cloud code in the cloud", f), "Claude Code in the Claude")
+
+    def test_special_characters(self):
+        f = self.fixes("c sharp = C#\nc++ = C \\1 plus\ndon't no = don't know\n")
+        self.assertEqual(vt.apply_fixes("C sharp and c++, I don\u2019t no", f), "C# and C \\1 plus, I don't know")
+
+    def test_vowel_signs_are_part_of_the_word(self):
+        f = self.fixes("\u0995\u09b0 = X\n\u0917\u093f\u091f \u0939\u092c = GitHub\n")
+        self.assertEqual(vt.apply_fixes("\u0995\u09b0\u09bf \u0995\u09b0\u0964", f), "\u0995\u09b0\u09bf X\u0964")
+        self.assertEqual(vt.apply_fixes("\u0917\u093f\u091f \u0939\u092c \u092a\u0930", f), "GitHub \u092a\u0930")
+
+    def test_bad_lines_and_no_file(self):
+        self.assertEqual(vt.apply_fixes("a b", self.fixes("just words\n= x\na =\n... = y\n")), "a b")
+        self.assertEqual(vt.load_fixes("/nonexistent/f.txt"), {})
+        self.assertEqual(vt.apply_fixes("same", {}), "same")
+
+
 class Hint(unittest.TestCase):
     def test_words_file(self):
         with tempfile.TemporaryDirectory() as d:
@@ -415,7 +449,7 @@ def write_wav(path, data):
 class FakeServer:
     """A stand-in whisper-server: answers like the real one and remembers what it was sent."""
 
-    def __init__(self, hears="Hello from the server.", word_p=0.9):
+    def __init__(self, hears="Hello from the server.", word_p=0.9, fails=None):
         self.requests, self.hears, self.word_p = [], hears, word_p
         owner = self
 
@@ -429,6 +463,9 @@ class FakeServer:
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"])).split(b"RIFF")[0].decode("utf-8", "replace")
                 owner.requests.append(body)
+                if fails and fails(body):                # as the real one when the GPU is full
+                    self.send_response(500); self.end_headers(); self.wfile.write(b'{"error":"failed to process audio"}')
+                    return
                 heard = owner.hears(body) if callable(owner.hears) else owner.hears
                 answer = json.dumps({"text": " " + heard, "segments": [{"words": [
                     {"word": " " + heard.split()[0], "probability": owner.word_p}]}]}) if heard else json.dumps({"text": "", "segments": []})
@@ -436,6 +473,38 @@ class FakeServer:
 
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown(); self.httpd.server_close()
+
+
+class FakeGemini:
+    """A stand-in for Google: remembers (path, key, body) and answers like the real one."""
+
+    def __init__(self, text="\u0986\u09ae\u09bf GitHub \u098f\u0964", codes=()):
+        self.requests, codes, owner = [], list(codes), self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def answer(self, body):
+                owner.requests.append((self.path, self.headers["x-goog-api-key"], body))
+                code = codes.pop(0) if codes else 200
+                reply = {"steps": [{"type": "model_output", "content": [{"type": "text", "text": text}]}]} if text else {"steps": []}
+                if code != 200:
+                    reply = {"error": {"code": code, "message": "no"}}
+                self.send_response(code); self.end_headers(); self.wfile.write(json.dumps(reply).encode())
+
+            def do_GET(self):
+                self.answer(None)
+
+            def do_POST(self):
+                self.answer(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
     def close(self):
@@ -631,6 +700,108 @@ class Engine(unittest.TestCase):
         real = [r for r in server.requests if 'name="temperature"' in r]
         self.assertEqual(len(real), 2)
         self.assertNotIn('name="prompt"', real[1])
+
+    def beams(self, server):
+        return ["beam_size" in r and r.split('name="beam_size"')[1].split()[0] for r in server.requests if 'name="temperature"' in r]
+
+    def test_beam_search_is_used(self):
+        server = FakeServer()
+        self.with_server(server, self.SPOKEN)
+        self.assertEqual(self.beams(server), ["5"])
+        for value, sent in (("1", "1"), ("99", "8"), ("oops", "5")):
+            server = FakeServer()
+            self.with_server(server, self.SPOKEN, VOICE_BEAM=value)
+            self.assertEqual(self.beams(server), [sent])
+
+    def test_beam_search_out_of_gpu_memory_uses_the_quick_mode(self):
+        server = FakeServer(fails=lambda body: 'name="beam_size"' in body and "\r\n\r\n5\r\n" in body)
+        code, out = self.with_server(server, self.SPOKEN + self.SPOKEN, VOICE_PROMPT="0")
+        self.assertEqual(len([l for l in out if l == "TEXT Hello from the server."]), 2, out)
+        self.assertEqual(self.beams(server), ["5", "1", "1"])               # it is not tried again every time
+        self.assertFalse([l for l in self.logged() if l.startswith("whisper-cli")])
+
+    def test_fixes_are_typed_and_reach_commands(self):
+        with open(self.home + "/.config/voice-type-fixes.txt", "w") as f:
+            f.write("hello world = Hello PipeWire\nscratch hot = scratch that\n")
+        self.assertIn("TEXT Hello PipeWire.", self.run_file(self.SPOKEN)[1])
+        self.assertIn("UNDO", self.run_file(self.SPOKEN, STUB_HEARS="Scratch hot.")[1])
+
+    # -- Gemini
+    KEY = "test-key-" + "x" * 30
+
+    def gemini(self, server, mode="gemini bn-IN", key=KEY, data=None, **env):
+        with open(self.home + "/.config/voice-type-mode", "w") as f:
+            f.write(mode + "\n")
+        if key:
+            with open(self.home + "/.config/voice-type-gemini.key", "w") as f:
+                f.write(key + "\n")
+        try:
+            return self.run_file(data or self.SPOKEN, VOICE_GEMINI_URL=server.url, **env)
+        finally:
+            server.close()
+
+    def test_gemini_types_the_phrase_and_whisper_is_not_used(self):
+        with open(self.dir + "/words.txt", "w") as f:
+            f.write("GitHub\nPipeWire\n")
+        server = FakeGemini()
+        code, out = self.gemini(server)
+        self.assertIn("TEXT \u0986\u09ae\u09bf GitHub \u098f\u0964", out)
+        path, key, body = server.requests[0]
+        self.assertEqual((path, key, body["model"], body["store"]), ("/interactions", self.KEY, "gemini-transcribe-1", False))
+        self.assertEqual(body["generation_config"]["transcription_config"],
+                         {"language_codes": ["bn-IN"], "custom_vocabulary": ["GitHub", "PipeWire"]})
+        self.assertFalse([l for l in self.logged() if "whisper" in l or "voice-type-server" in l])
+
+    def test_gemini_auto_language_commands_and_silence(self):
+        server = FakeGemini(text="New line.")
+        self.assertIn("KEY shift-enter 1", self.gemini(server, "gemini auto")[1])
+        self.assertEqual(server.requests[0][2]["generation_config"]["transcription_config"], {"language_codes": []})
+        self.assertFalse([l for l in self.gemini(FakeGemini(text=""))[1] if not l.startswith("STATUS")])
+        server = FakeGemini()
+        self.gemini(server, data=self.NOISE)
+        self.assertEqual(server.requests, [], "noise is never sent to Google")
+
+    def test_whisper_mode_sends_nothing_to_google(self):
+        for mode in ("whisper", "", "nonsense", "gemini ../x"):
+            server = FakeGemini()
+            self.assertIn("TEXT Hello world.", self.gemini(server, mode)[1], mode)
+            self.assertEqual(server.requests, [])
+
+    def test_gemini_problems_are_explained_and_the_key_is_never_shown(self):
+        for codes, words in (([429], "limit"), ([400], "could not"), ([403], "does not accept"), ([503, 503], "not available")):
+            code, out = self.gemini(FakeGemini(codes=codes))
+            errors = [l for l in out if l.startswith("ERROR")]
+            self.assertEqual(len(errors), 1, out)
+            self.assertIn(words, errors[0])
+            self.assertNotIn(self.KEY, "\n".join(out))
+            self.assertFalse([l for l in out if l.startswith("TEXT")])
+        self.assertTrue([l for l in self.gemini(FakeGemini(codes=[503]))[1] if l.startswith("TEXT")], "tried again once")
+        gone = FakeGemini(); gone.close()
+        self.assertTrue([l for l in self.run_file(self.SPOKEN, VOICE_GEMINI_URL=gone.url) if "Can't reach Google" in str(l)])
+
+    def test_gemini_without_a_key(self):
+        code, out = self.gemini(FakeGemini(), key=None)
+        self.assertEqual(code, 1)
+        self.assertTrue(out[-1].startswith("ERROR No Gemini API key yet"), out)
+
+    def save_key(self, server, key):
+        p = subprocess.run([sys.executable, ENGINE, "--save-key"], env={**self.env, "VOICE_GEMINI_URL": server.url},
+                           input=key + "\n", capture_output=True, text=True, timeout=30)
+        server.close()
+        self.assertNotIn(key, p.stdout + p.stderr)
+        return p.returncode, p.stdout.strip()
+
+    def test_save_key(self):
+        path = self.home + "/.config/voice-type-gemini.key"
+        self.assertEqual(self.save_key(FakeGemini(), self.KEY), (0, "OK Key saved"))
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        code, out = self.save_key(FakeGemini(codes=[403]), "another-key-" + "y" * 30)
+        self.assertEqual((code, out.split()[0]), (1, "ERROR"))
+        server = FakeGemini()
+        self.assertEqual(self.save_key(server, "not a key")[0], 1)
+        self.assertEqual(server.requests, [])
+        with open(path) as f:
+            self.assertEqual(f.read().strip(), self.KEY, "a bad key never replaces the good one")
 
     def test_low_confidence_short_word_from_server(self):
         code, out = self.with_server(FakeServer(hears="Yes.", word_p=0.2), self.SPOKEN, VOICE_PROMPT="0")

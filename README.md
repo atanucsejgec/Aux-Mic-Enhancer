@@ -61,7 +61,7 @@ and `aux-mic-toggle ai-on`. It may use at most 500 MB of RAM; if it stops, the n
 <p align="center"><img src="docs/voice.svg" alt="Press Page Up and speak: whisper.cpp on your GPU types each phrase where your cursor is" width="100%"></p>
 
 Press **Page Up** in any app, speak, and the text is typed where your cursor is. Press **Page Up** again to stop.
-It runs offline on your GPU with whisper.cpp, using the enhanced mic. See [voice-type/README.md](voice-type/README.md).
+By default it runs offline on your GPU with whisper.cpp, using the enhanced mic; Google Gemini is optional, for other languages. See [voice-type/README.md](voice-type/README.md).
 The installer finds whisper.cpp automatically, or pass `--whisper-dir <folder>`. No whisper.cpp yet:
 `tools/setup-whisper.sh`.
 
@@ -69,6 +69,9 @@ The installer finds whisper.cpp automatically, or pass `--whisper-dir <folder>`.
   Enter key) on their own, after a short pause.
 - Put names and technical terms in `~/.config/voice-type-words.txt`, one per line, and they are spelled your way.
   A copy of the author's list is kept in `voice-type/my-words.txt`; `install.sh` uses it on a new computer (change it to your own words).
+- **Hold Page Up** to switch language: English with Whisper on your computer, or Bengali, Hindi and others with Google Gemini
+  (your own API key; what you say is then sent to Google). [Details](voice-type/README.md#bengali-hindi-and-other-languages-google-gemini)
+- Whisper keeps typing the same thing wrong? Add a line like `get hub = GitHub` to `~/.config/voice-type-fixes.txt`.
 - The mic switches off as soon as you stop. To keep it open for a moment, so the next Page Up is ready at once, set
   `VOICE_MIC_LINGER_S=45` in `~/.config/voice-type.conf`.
 
@@ -165,7 +168,8 @@ In the meeting app: set its own noise reduction to **Low/Auto** (cleaning twice 
 | DeepFilterNet (optional) | AI noise remover for meetings |
 | whisper.cpp (optional) | Offline voice typing on the GPU |
 | Python | Voice typing engine, aux jack follower |
-| JavaScript (GNOME Shell) | Top-bar icon, Page Up key |
+| JavaScript (GNOME Shell) | Top-bar icon, Page Up key, language popup |
+| Google Gemini API (optional) | Voice typing in Bengali, Hindi and other languages |
 | Bash + systemd | Installer, on/off switch, background services |
 | HTML + Web Audio | Mic test page |
 
@@ -220,6 +224,7 @@ flowchart LR
 | `voice-type/voice-type` | `~/.local/bin/` |
 | `voice-type/voice-type.conf.example` | `~/.config/voice-type.conf` (only if missing) |
 | `voice-type/my-words.txt` (or `voice-type-words.example.txt` if it is missing) | `~/.config/voice-type-words.txt` (only if missing) |
+| `voice-type/voice-type-fixes.example.txt` | `~/.config/voice-type-fixes.txt` (only if missing) |
 
 ### Change it
 

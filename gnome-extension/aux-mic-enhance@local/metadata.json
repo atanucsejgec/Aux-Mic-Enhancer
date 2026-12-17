@@ -1,7 +1,7 @@
 {
   "uuid": "aux-mic-enhance@local",
   "name": "Aux Mic Enhance",
-  "description": "One-click top-bar switch for the enhanced aux mic, Page Up voice typing, and Page Down screen text (copy any text on screen, like Google Lens).",
-  "version-name": "1.1.0",
+  "description": "One-click top-bar switch for the enhanced aux mic, Page Up voice typing (hold the key to choose the language), and Page Down screen text (copy any text on screen, like Google Lens).",
+  "version-name": "1.2.0",
   "shell-version": ["46", "47", "48", "49", "50"]
 }

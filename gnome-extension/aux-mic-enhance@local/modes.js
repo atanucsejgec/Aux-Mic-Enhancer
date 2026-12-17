@@ -1,0 +1,56 @@
+// Which engine and language voice typing uses, and the settings the extension reads itself.
+// No GNOME imports, so it can be tested on its own (tests/test_modes.js).
+
+export const DEFAULT_LANGS = ['bn-IN', 'hi-IN'];
+
+/** The value of KEY=value in the text of voice-type.conf, or ''. */
+export function setting(conf, key) {
+    let value = '';
+    for (const line of conf.split('\n')) {
+        const m = line.match(/^\s*([A-Z_]+)\s*=\s*(.*?)\s*$/);
+        if (m && m[1] === key) value = m[2].replace(/^(["'])(.*)\1$/, '$2');
+    }
+    return value;
+}
+
+/** [voice typing key, screen text key]: Page Up and Page Down, or the other way round with VOICE_KEY=Page_Down. */
+export function hotkeys(conf) {
+    const down = /^page[_ ]?down$/i.test(setting(conf, 'VOICE_KEY'));
+    return down ? ['Page_Down', 'Page_Up'] : ['Page_Up', 'Page_Down'];
+}
+
+/** The saved line as one of the modes: 'whisper', 'gemini auto', 'gemini bn-IN'. */
+export function parseMode(line) {
+    const m = line.trim().match(/^gemini(?:\s+(auto|[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*))?$/);
+    return m ? `gemini ${m[1] ?? 'auto'}` : 'whisper';
+}
+
+function languageName(code, inLocale) {
+    if (inLocale === 'en' && /^bn\b/.test(code)) return 'Bengali';      // the system says "Bangla"
+    try {
+        return new Intl.DisplayNames([inLocale], {type: 'language', languageDisplay: 'standard'}).of(code.split('-')[0]);
+    } catch {
+        return code;
+    }
+}
+
+/** The rows of the popup: [{mode, title, detail}]. VOICE_GEMINI_LANGS=bn-IN,hi-IN,ta-IN adds languages. */
+export function choices(conf, current) {
+    const whisperLang = setting(conf, 'VOICE_LANG') || 'en';
+    const langs = setting(conf, 'VOICE_GEMINI_LANGS').split(/[\s,]+/)
+        .filter(c => /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(c));
+    const codes = langs.length ? langs : [...DEFAULT_LANGS];
+    const now = parseMode(current);
+    if (now.startsWith('gemini ') && now !== 'gemini auto') codes.push(now.slice(7));   // always show what is in use
+    const rows = [{
+        mode: 'whisper',
+        title: whisperLang === 'auto' ? 'Any language' : languageName(whisperLang, 'en'),
+        detail: 'Whisper, on this computer',
+    }];
+    for (const code of new Set(codes)) {
+        const own = languageName(code, code), english = languageName(code, 'en');
+        rows.push({mode: `gemini ${code}`, title: own === english ? own : `${own}  (${english})`, detail: 'Google Gemini'});
+    }
+    rows.push({mode: 'gemini auto', title: 'Any language', detail: 'Google Gemini, finds it by itself'});
+    return rows;
+}

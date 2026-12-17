@@ -5,6 +5,10 @@
 //                            it hears into the focused window. Press Page Up again to stop.
 //                            "new line" / "new paragraph" start a new line, "scratch that" deletes the last
 //                            phrase, "clear" the last word ("clear two", "clear all"), "enter", "send" or "done" on its own presses the real Enter key.
+//  * Hold Page Up         -> a popup to choose the engine and language (Whisper on this computer, or Google
+//                            Gemini for Bengali, Hindi and others) and to enter the Gemini API key.
+//                            Right click on the icon opens it too. VOICE_KEY=Page_Down in
+//                            ~/.config/voice-type.conf swaps the two keys.
 //  * Press Page Down      -> take a screenshot of the whole screen and open ~/.local/bin/screen-lens on it:
 //                            all the text on screen becomes selectable, like Google Lens. Page Down again
 //                            (or Esc) closes it. Page Down is only taken over when screen-lens is installed.
@@ -22,6 +26,8 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import {takeBack} from './takeback.js';
+import {hotkeys} from './modes.js';
+import {Chooser, CONF_FILE as VOICE_CONF, readText} from './chooser.js';
 
 Gio._promisify(Shell.Screenshot.prototype, 'screenshot');
 
@@ -34,10 +40,8 @@ const program = name => {
 };
 const TOGGLE = program('aux-mic-toggle');
 const VOICE_TYPE = program('voice-type');
-const VOICE_CONF = GLib.build_filenamev([GLib.get_user_config_dir(), 'voice-type.conf']);
 const SCREEN_LENS = GLib.build_filenamev([HOME_BIN, 'screen-lens']);
-const HOTKEY = 'Page_Up';
-const LENS_HOTKEY = 'Page_Down';
+const HOLD_MS = 500;          // the voice typing key held this long opens the popup
 const READY_FLASH_MS = 2000;
 const PILL = 'border-radius: 12px; padding: 2px 7px;';
 const EARLY_STOP_MS = 3000;   // longest wait for the engine's first line before a stop is sent anyway
@@ -67,8 +71,15 @@ class AuxMicIndicator extends PanelMenu.Button {
         this._destroyed = false;
         this._lens = null;           // running screen-lens process
         this._lensBusy = false;      // screenshot being taken
+        this._chooser = null;        // the open popup
+        this._holdId = 0;            // timer while the voice typing key is down
+        this._startOnRelease = false;
 
-        this.connect('button-press-event', () => { this._onClick(); return Clutter.EVENT_STOP; });
+        this.connect('button-press-event', (_a, ev) => {
+            if (ev.get_button() === Clutter.BUTTON_SECONDARY) this._openChooser();
+            else this._onClick();
+            return Clutter.EVENT_STOP;
+        });
         this.connect('touch-event', (_a, ev) => {
             if (ev.type() === Clutter.EventType.TOUCH_BEGIN) this._onClick();
             return Clutter.EVENT_STOP;
@@ -94,14 +105,21 @@ class AuxMicIndicator extends PanelMenu.Button {
         this._actions = new Map();   // action id -> handler
         // Voice typing not set up (no Whisper): its key stays a normal key
         const keys = [];
+        const [voiceKey, lensKey] = hotkeys(readText(VOICE_CONF));
+        this._voiceAction = 0;
+        // the shell tells us when the key is released (recent GNOME versions); without that there is no
+        // "hold", and the popup opens with a right click on the icon
+        this._knowsRelease = Meta.KeyBindingFlags.TRIGGER_RELEASE !== undefined;
         if (GLib.file_test(VOICE_CONF, GLib.FileTest.EXISTS))
-            keys.push([HOTKEY, () => this._toggleDictation()]);
+            keys.push([voiceKey, () => this._onVoiceKeyDown()]);
         // Without Screen Lens, Page Down stays a normal key (install it, then log out and in once)
         if (GLib.file_test(SCREEN_LENS, GLib.FileTest.IS_EXECUTABLE))
-            keys.push([LENS_HOTKEY, () => this._toggleLens()]);
+            keys.push([lensKey, () => this._toggleLens()]);
         for (const [key, handler] of keys) {
             // IGNORE_AUTOREPEAT: holding the key down is one press, not start-stop-start-stop
-            const action = global.display.grab_accelerator(key, Meta.KeyBindingFlags.IGNORE_AUTOREPEAT);
+            const voice = key === voiceKey;
+            const action = global.display.grab_accelerator(key, Meta.KeyBindingFlags.IGNORE_AUTOREPEAT |
+                (voice && this._knowsRelease ? Meta.KeyBindingFlags.TRIGGER_RELEASE : 0));
             if (action === Meta.KeyBindingAction.NONE) {
                 Main.notify('Aux Mic Enhance', `Could not take over the ${key} key (another app is using it).`);
                 continue;
@@ -109,15 +127,56 @@ class AuxMicIndicator extends PanelMenu.Button {
             Main.wm.allowKeybinding(Meta.external_binding_name_for_action(action),
                 Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW | Shell.ActionMode.POPUP);
             this._actions.set(action, handler);
+            if (voice) this._voiceAction = action;
         }
         this._accelId = global.display.connect('accelerator-activated', (_d, action) => {
             this._actions.get(action)?.();
         });
+        this._releaseId = this._knowsRelease
+            ? global.display.connect('accelerator-deactivated', (_d, action) => {
+                if (action === this._voiceAction) this._onVoiceKeyUp();
+            }) : 0;
+    }
+
+    _onVoiceKeyDown() {
+        if (this._chooser) return;
+        if (!this._knowsRelease) { this._toggleDictation(); return; }
+        // Stopping happens at once. Starting waits for the release, because it may become a "hold".
+        this._startOnRelease = !this._dictation;
+        this._stopDictation();
+        this._endHold();
+        this._holdId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, HOLD_MS, () => {
+            this._holdId = 0;
+            this._openChooser();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _onVoiceKeyUp() {
+        if (!this._holdId) return;       // it was a hold: the popup is open
+        this._endHold();
+        if (this._startOnRelease && !this._dictation) this._startDictation();
+    }
+
+    _endHold() {
+        if (this._holdId) GLib.source_remove(this._holdId);
+        this._holdId = 0;
+    }
+
+    _openChooser() {
+        if (this._chooser) return;
+        this._stopDictation();           // the new choice counts from the next start
+        const chooser = new Chooser(VOICE_TYPE);
+        this._chooser = chooser;
+        chooser.connect('destroy', () => { if (this._chooser === chooser) this._chooser = null; });
+        if (!chooser.open()) chooser.destroy();      // something else has the keyboard (e.g. the lock screen)
     }
 
     _releaseHotkey() {
         if (this._accelId) global.display.disconnect(this._accelId);
         this._accelId = 0;
+        if (this._releaseId) global.display.disconnect(this._releaseId);
+        this._releaseId = 0;
         for (const action of this._actions?.keys() ?? []) {
             Main.wm.allowKeybinding(Meta.external_binding_name_for_action(action), Shell.ActionMode.NONE);
             global.display.ungrab_accelerator(action);
@@ -499,6 +558,9 @@ class AuxMicIndicator extends PanelMenu.Button {
         this._clipBusy = false;
         this._endErase();
         this._endFlash();
+        this._endHold();
+        this._chooser?.destroy();
+        this._chooser = null;
         this._releaseHotkey();
         if (this._focusId) global.display.disconnect(this._focusId);
         this._focusId = 0;

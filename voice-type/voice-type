@@ -2,7 +2,7 @@
 """voice-type: live dictation engine for Aux Mic Enhance.
 
 Listens on the enhanced mic, cuts the audio at your pauses, transcribes each phrase with
-whisper.cpp on the GPU and prints one line per event on stdout:
+whisper.cpp on the GPU (or, if you choose it, with Google's Gemini) and prints one line per event on stdout:
 
     STATUS starting | STATUS listening | STATUS transcribing | STATUS timeout | STATUS stopped
     TEXT <phrase>            type this
@@ -32,6 +32,8 @@ Settings come from environment variables or ~/.config/voice-type.conf (KEY=value
     VOICE_MIC_LINGER_S   keep the mic open this long after dictation, so the next Page Up is ready
                          at once, e.g. 45 (default 0 = close it straight away)
     VOICE_WORDS_FILE     your own words, one per line (default ~/.config/voice-type-words.txt)
+    VOICE_FIXES_FILE     automatic corrections, "wrong = right" lines (default ~/.config/voice-type-fixes.txt)
+    VOICE_BEAM       how many possible sentences Whisper compares, 1-8 (default 5; 1 = quick mode, the default without a GPU)
     VOICE_PROMPT     1 = give Whisper your words and the previous phrase as context (default 1)
     VOICE_COMMANDS   1 = obey "new line", "new paragraph", "scratch that", "clear", "copy", "paste", "enter", "send", "done" (default 1)
     VOICE_NEED_VOICE 1 = sound without a voice in it (hiss, fan, clicks) is never sent to Whisper (default 1).
@@ -43,6 +45,14 @@ Settings come from environment variables or ~/.config/voice-type.conf (KEY=value
     VOICE_SERVER     1 = use whisper-server (model stays loaded, ~0.3 s per phrase), 0 = whisper-cli (default 1)
     VOICE_SERVER_PORT        local port for whisper-server (default 8178)
     VOICE_SERVER_IDLE_MIN    stop the server this many minutes after the last dictation (default 10)
+
+Which engine and language: ~/.config/voice-type-mode, one line, written by the popup of the GNOME extension
+(hold the voice typing key):   "whisper"  |  "gemini auto"  |  "gemini bn-IN"  (any language code Gemini knows)
+    VOICE_MODE       overrides that file, e.g. "gemini hi-IN"
+    VOICE_GEMINI_KEY_FILE    your own Gemini API key (default ~/.config/voice-type-gemini.key)
+    VOICE_GEMINI_MODEL       default gemini-transcribe-1
+With Gemini every phrase is sent to Google over the internet. With Whisper nothing leaves this computer.
+"voice-type --save-key" reads a key from stdin, checks it with Google and saves it (readable only by you).
 
 Server: if WHISPER_DIR/bin/whisper-server exists it is started as the systemd user unit
 "voice-type-server" and stopped by the timer "voice-type-server-idle" after the idle time.
@@ -72,8 +82,8 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _stop_signal)
     signal.signal(signal.SIGINT, _stop_signal)
 
-import array, collections, glob, json, math, os, re, queue, shutil, subprocess, sys, tempfile, time, uuid, wave  # noqa: E402,E401
-import urllib.request  # noqa: E402
+import array, base64, collections, glob, json, math, os, re, queue, shutil, subprocess, sys, tempfile, time, uuid, wave  # noqa: E402,E401
+import urllib.error, urllib.request  # noqa: E402,E401
 
 RATE = 16000
 FRAME = 480                      # 30 ms
@@ -84,6 +94,17 @@ ENHANCE_UNIT = "aux-mic-enhanced"
 SERVER_UNIT = "voice-type-server"
 IDLE_UNIT = "voice-type-server-idle"
 LINGER_UNIT = "voice-type-mic-linger"
+MODE_FILE = "~/.config/voice-type-mode"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+
+def read_line(path):
+    """The first line of a small file, '' if there is none."""
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as f:
+            return f.readline().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
 
 
 def load_settings():
@@ -107,14 +128,25 @@ def load_settings():
     s.setdefault("VOICE_SERVER_IDLE_MIN", "10")
     s.setdefault("VOICE_MIC_LINGER_S", "0")
     s.setdefault("VOICE_WORDS_FILE", os.path.expanduser("~/.config/voice-type-words.txt"))
+    s.setdefault("VOICE_FIXES_FILE", os.path.expanduser("~/.config/voice-type-fixes.txt"))
+    s.setdefault("VOICE_BEAM", str(default_beam(s)))
     s.setdefault("VOICE_PROMPT", "1")
     s.setdefault("VOICE_COMMANDS", "1")
     s.setdefault("VOICE_NEED_VOICE", "1")
     s.setdefault("VOICE_NEWLINE_KEY", "shift-enter")
+    s.setdefault("VOICE_GEMINI_KEY_FILE", os.path.expanduser("~/.config/voice-type-gemini.key"))
+    s.setdefault("VOICE_GEMINI_MODEL", "gemini-transcribe-1")
+    s.setdefault("VOICE_GEMINI_URL", GEMINI_URL)         # (changed only by the tests)
+    if "VOICE_MODE" not in os.environ:                   # what was chosen in the popup
+        s["VOICE_MODE"] = read_line(MODE_FILE) or s.get("VOICE_MODE", "")
     if not s.get("WHISPER_MODEL"):
         models = sorted(glob.glob(os.path.join(s["WHISPER_DIR"], "models", "ggml-*.bin")))
         s["WHISPER_MODEL"] = models[0] if models else ""
     return s
+
+
+def default_beam(cfg):
+    return 1 if cfg["WHISPER_DEVICE"] == "cpu" else 5    # comparing sentences is too slow without a GPU
 
 
 def number(cfg, key, default):
@@ -167,8 +199,13 @@ STRICT_VOICE_MS, STRICT_RUN_MS, STRICT_WORD_P = 200, 100, 0.55
 ANY_VOICE_MS = 60                                       # every phrase needs this much voice to reach Whisper at all
 
 
+# \w leaves out the vowel signs of Bengali, Hindi, Tamil, Thai ..., which are part of the word
+# (U+0964/0965 are the full stops of these scripts)
+LETTER = r"\w\u0300-\u036f\u0900-\u0963\u0966-\u0dff\u0e31-\u0e4e\u0eb1-\u0ecd"
+
+
 def normalise(text):
-    return re.sub(r"[^\w' ]+", " ", text.lower().replace("’", "'")).split()
+    return re.sub(rf"[^{LETTER}' ]+", " ", text.lower().replace("’", "'")).split()
 
 
 def fake_group(text):
@@ -269,18 +306,24 @@ def keep_phrase(text, pcm, word_p=None):
 WORDS_MAX, PREVIOUS_MAX = 400, 200                      # characters; Whisper reads at most ~220 tokens
 
 
-def load_words(path):
-    """One word or name per line; '#' starts a comment. Returns a short 'a, b, c.' string."""
+def list_words(path, max_chars, max_words=1000):
+    """One word or name per line; '#' starts a comment."""
     words, size = [], 0
     try:
         with open(path, encoding="utf-8") as f:
             for line in f:
                 w = " ".join(line.split("#", 1)[0].split())
-                if w and w not in words and size + len(w) + 2 <= WORDS_MAX:
+                if w and w not in words and size + len(w) + 2 <= max_chars and len(words) < max_words:
                     words.append(w)
                     size += len(w) + 2
     except (OSError, UnicodeDecodeError):
         pass
+    return words
+
+
+def load_words(path):
+    """The hint for Whisper: a short 'a, b, c.' string."""
+    words = list_words(path, WORDS_MAX)
     return ", ".join(words) + "." if words else ""
 
 
@@ -298,6 +341,35 @@ def echoes_prompt(text, prompt):
         return False
     n = len(out)
     return any(hint[i:i + n] == out for i in range(len(hint) - n + 1))
+
+
+# ---- automatic corrections: "get hub = GitHub" -----------------------------------------------
+def fix_key(text):
+    return re.sub(r"[\s-]+", " ", text.lower().replace("’", "'")).strip()
+
+
+def load_fixes(path):
+    """{what Whisper types: what you want} from "wrong = right" lines. A '#' at the start or after a space is a comment."""
+    fixes = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                wrong, _, right = re.sub(r"(^|\s)#.*", "", line.rstrip("\n")).partition("=")
+                wrong, right = fix_key(wrong), " ".join(right.split())
+                if right and re.search(r"\w", wrong):
+                    fixes[wrong] = right
+    except (OSError, UnicodeDecodeError):
+        pass
+    return fixes
+
+
+def apply_fixes(text, fixes):
+    """Whole words only, the longest match first, and never a correction of a correction."""
+    if not fixes:
+        return text
+    keys = sorted(fixes, key=len, reverse=True)
+    pattern = "|".join(r"[\s-]+".join(re.escape(w).replace("'", "['’]") for w in k.split()) for k in keys)
+    return re.sub(rf"(?<![{LETTER}])(?:{pattern})(?![{LETTER}])", lambda m: fixes.get(fix_key(m[0]), m[0]), text, flags=re.I)
 
 
 # ---- spoken commands (only when they are the whole phrase) ------------------------------------
@@ -397,6 +469,96 @@ def gpu_names(text):
     return [(i, n.strip()) for i, n in re.findall(r"ggml_vulkan: (\d+) = ([^|(]+)", text)]
 
 
+# ---- Gemini (Google), the second engine --------------------------------------------------------
+HOLD_HINT = "hold the voice typing key"
+
+
+def gemini_language(mode):
+    """"gemini bn-IN" -> "bn-IN", "gemini auto" -> "auto", anything else -> None (= Whisper)."""
+    m = re.fullmatch(r"gemini(?:\s+([A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*|auto))?", mode.strip())
+    return (m[1] or "auto") if m else None
+
+
+class Gemini:
+    def __init__(self, cfg, key=None):
+        self.url, self.model = cfg["VOICE_GEMINI_URL"], cfg["VOICE_GEMINI_MODEL"]
+        self.key = key if key is not None else read_line(cfg["VOICE_GEMINI_KEY_FILE"])
+        self.language = gemini_language(cfg.get("VOICE_MODE", "")) or "auto"
+        self.words = list_words(cfg["VOICE_WORDS_FILE"], 20000) if cfg["VOICE_PROMPT"] == "1" else []
+
+    def request(self, path, body=None, timeout=30):
+        """The answer as a dict. Raises WhisperError with a sentence for the user; the key is never part of it."""
+        data = json.dumps(body).encode() if body is not None else None
+        for attempt in (1, 2):
+            try:
+                req = urllib.request.Request(self.url + path, data=data,
+                                             headers={"Content-Type": "application/json", "x-goog-api-key": self.key})
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    return json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                if e.code >= 500 and attempt == 1:
+                    time.sleep(0.5)
+                    continue
+                raise WhisperError(self.explain(e.code, e.read().decode("utf-8", "replace"))) from None
+            except (OSError, ValueError) as e:            # no network, timeout, broken answer
+                debug(f"Gemini: {type(e).__name__}")
+                if attempt == 1 and not isinstance(e, TimeoutError):
+                    time.sleep(0.5)
+                    continue
+                raise WhisperError("Can't reach Google. Check the internet connection, or "
+                                   f"{HOLD_HINT} and choose Whisper, which works offline") from None
+
+    @staticmethod
+    def explain(code, body):
+        if code in (401, 403) or "API_KEY_INVALID" in body or "API key" in body:
+            return f"Google does not accept the Gemini API key. To paste another one, {HOLD_HINT}"
+        if code == 429:
+            return f"The limit of your Gemini API key is reached. Wait a while, or {HOLD_HINT} to change the key or choose Whisper"
+        if code >= 500:
+            return "Gemini is not available at the moment. Try again in a minute"
+        try:
+            detail = json.loads(body)["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            detail = ""
+        return f"Gemini could not transcribe this (error {code}). {' '.join(str(detail).split())[:160]}".strip()
+
+    def transcribe(self, path):
+        with open(path, "rb") as f:
+            audio = base64.b64encode(f.read()).decode()
+        options = {"language_codes": [] if self.language == "auto" else [self.language]}
+        if self.words:
+            options["custom_vocabulary"] = self.words
+        answer = self.request("/interactions", {
+            "model": self.model, "store": False,         # don't keep this request in the Gemini account
+            "input": [{"type": "audio", "data": audio, "mime_type": "audio/wav"}],
+            "generation_config": {"transcription_config": options}})
+        return " ".join(c["text"] for step in answer.get("steps") or [] if step.get("type") == "model_output"
+                        for c in step.get("content") or [] if c.get("text"))
+
+
+def save_key(cfg, key):
+    """Check a Gemini key with Google and save it, readable only by this user. Returns (saved?, message)."""
+    key = key.strip()
+    if not re.fullmatch(r"[\x21-\x7e]{20,300}", key):
+        return False, "This does not look like an API key"
+    try:
+        Gemini(cfg, key).request("/models/" + cfg["VOICE_GEMINI_MODEL"], timeout=15)
+    except WhisperError as e:
+        return False, str(e).split(". ")[0]
+    path = cfg["VOICE_GEMINI_KEY_FILE"]
+    tmp = path + ".new"
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(key + "\n")
+        os.replace(tmp, path)                            # the old key stays until the new one is complete
+    except OSError as e:
+        return False, f"The key could not be saved ({e.strerror})"
+    return True, "Key saved"
+
+
 class Transcriber(threading.Thread):
     def __init__(self, cfg):
         super().__init__(daemon=True)
@@ -412,13 +574,16 @@ class Transcriber(threading.Thread):
         self.server_bin = os.path.join(wdir, "bin", "whisper-server")
         self.port = int(number(cfg, "VOICE_SERVER_PORT", 8178))
         self.base = f"http://127.0.0.1:{self.port}"
-        self.use_server = cfg["VOICE_SERVER"] == "1" and os.access(self.server_bin, os.X_OK)
+        self.gemini = Gemini(cfg) if gemini_language(cfg.get("VOICE_MODE", "")) else None
+        self.use_server = not self.gemini and cfg["VOICE_SERVER"] == "1" and os.access(self.server_bin, os.X_OK)
         self.server_ready = threading.Event()
         self.launch = threading.Lock()                   # start of the server vs. the idle timer at the end
         self.finished = False
         self.said = set()                                # each error is shown once
         self.prompting = cfg["VOICE_PROMPT"] == "1"
         self.words = load_words(cfg["VOICE_WORDS_FILE"]) if self.prompting else ""
+        self.fixes = load_fixes(cfg.get("VOICE_FIXES_FILE", ""))
+        self.beam = max(1, min(8, int(number(cfg, "VOICE_BEAM", default_beam(cfg)))))     # whisper.cpp allows at most 8
         self.history = []                                # what was typed, newest last (for the hint and "scratch that")
         self.commands = cfg["VOICE_COMMANDS"] == "1"
         self.need_voice = cfg["VOICE_NEED_VOICE"] == "1"
@@ -427,6 +592,8 @@ class Transcriber(threading.Thread):
     def begin(self):
         self.tmp = tempfile.mkdtemp(prefix="voice-type-", dir=os.environ.get("XDG_RUNTIME_DIR") or None)
         self.start()
+        if self.gemini:
+            return
         if self.use_server:
             threading.Thread(target=self.start_server, daemon=True).start()
         # A wrong GPU number does not fail: whisper.cpp quietly uses the CPU, 10x slower. Say so.
@@ -557,19 +724,30 @@ class Transcriber(threading.Thread):
 
     def transcribe(self, path, prompt=""):
         """(text, Whisper's confidence in the first word or None). Raises WhisperError."""
+        if self.gemini:
+            return self.gemini.transcribe(path), None
         if self.use_server:
             self.server_ready.wait(130)
         if self.use_server:
             fields = {"response_format": "verbose_json", "no_language_probabilities": "true",
-                      "temperature": "0.0", "language": self.cfg["VOICE_LANG"]}
+                      "temperature": "0.0", "language": self.cfg["VOICE_LANG"], "beam_size": str(self.beam)}
             if prompt:
                 fields.update(prompt=prompt, max_context="-1")    # the server runs with -mc 0, which ignores a prompt
             try:
-                return self.read_server(post_wav(self.base + "/inference", path, fields))
+                try:
+                    return self.read_server(post_wav(self.base + "/inference", path, fields))
+                except (WhisperError, urllib.error.HTTPError) as e:
+                    if self.beam == 1:
+                        raise
+                    # most likely the GPU memory is full: beam search needs about 240 MB more than the quick mode
+                    debug(f"beam search failed ({e}): quick mode until the next Page Up")
+                    self.beam = 1
+                    fields["beam_size"] = "1"
+                    return self.read_server(post_wav(self.base + "/inference", path, fields))
             except Exception as e:                       # noqa: BLE001
                 debug(f"server request failed ({e}); using whisper-cli")
         cmd = [self.cli, "-m", self.cfg["WHISPER_MODEL"], *self.dev_args, "-l", self.cfg["VOICE_LANG"],
-               "-nt", "-np", "-sns", *(["--prompt", prompt] if prompt else ["-mc", "0"]), path]
+               "-bs", str(self.beam), "-nt", "-np", "-sns", *(["--prompt", prompt] if prompt else ["-mc", "0"]), path]
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, env=self.env, timeout=120)
         except subprocess.TimeoutExpired:
@@ -613,6 +791,8 @@ class Transcriber(threading.Thread):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def check(self):
+        if self.gemini:
+            return None if self.gemini.key else f"No Gemini API key yet. To paste yours, {HOLD_HINT}"
         if not os.access(self.cli, os.X_OK):
             return f"whisper-cli not found at {self.cli} (set WHISPER_DIR in {CONF})"
         if not os.path.exists(self.cfg["WHISPER_MODEL"]):
@@ -625,7 +805,7 @@ class Transcriber(threading.Thread):
             debug("no voice in this sound (hiss, fan, clicks...) -> dropped")
             return None
         previous = self.history[-1] if self.history else ""
-        prompt = build_prompt(self.words, previous) if self.prompting else ""
+        prompt = build_prompt(self.words, previous) if self.prompting and not self.gemini else ""
         out, word_p = self.transcribe(path, prompt)
         text = clean_text(out)
         if prompt and text and echoes_prompt(text, prompt):
@@ -639,6 +819,10 @@ class Transcriber(threading.Thread):
         debug(f"{text!r}: {why} -> {'typed' if keep else 'dropped'}")
         if not keep:
             return None
+        fixed = apply_fixes(text, self.fixes)
+        if fixed != text:
+            debug(f"{text!r} corrected to {fixed!r}")
+            text = fixed
         cmd = command_for(text) if self.commands else None
         if cmd == "submit":
             # Enter can send a message or run a command: only for a clearly spoken word, else do nothing.
@@ -667,7 +851,7 @@ class Transcriber(threading.Thread):
                 say("STATUS", "transcribing")
                 t0 = time.time()
                 result = self.hear(path, pcm)
-                debug(f"{seconds:.1f}s phrase done in {time.time() - t0:.2f} s ({'server' if self.use_server else 'cli'})")
+                debug(f"{seconds:.1f}s phrase done in {time.time() - t0:.2f} s ({'gemini' if self.gemini else 'server' if self.use_server else 'cli'})")
                 if result:
                     kind, text = result
                     if kind == "text":
@@ -994,8 +1178,8 @@ def main():
         say("STATUS", "timeout")
         if shutil.which("notify-send"):
             subprocess.run(["notify-send", "-i", "audio-input-microphone", "Voice typing stopped",
-                            f"No speech for {secs / 60:g} minute{'s' if secs != 60 else ''}. Press Page Up to start again."
-                            if secs >= 60 else f"No speech for {secs:.0f} seconds. Press Page Up to start again."],
+                            f"No speech for {secs / 60:g} minute{'s' if secs != 60 else ''}. Press the key to start again."
+                            if secs >= 60 else f"No speech for {secs:.0f} seconds. Press the key to start again."],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     say("STATUS", "stopped")
     return 0
@@ -1004,4 +1188,8 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--linger"]:
         sys.exit(linger(float(sys.argv[2]) if len(sys.argv) > 2 else 45))
+    if sys.argv[1:2] == ["--save-key"]:
+        ok, message = save_key(load_settings(), sys.stdin.readline())
+        say("OK" if ok else "ERROR", message)
+        sys.exit(0 if ok else 1)
     sys.exit(main())

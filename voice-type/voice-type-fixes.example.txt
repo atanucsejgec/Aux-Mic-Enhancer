@@ -1,0 +1,13 @@
+# Automatic corrections for Page Up voice typing:   what Whisper types = what you want
+# One per line. Capitals don't matter on the left side; the right side is typed exactly as you write it.
+# Only whole words are changed ("get hub" is fixed, "get hubs" is not). Lines starting with # are ignored.
+# Don't put ordinary words on the left: they would be changed every time you say them.
+# Changes apply the next time you press Page Up.
+
+get hub = GitHub
+git hub = GitHub
+pipe wire = PipeWire
+java script = JavaScript
+type script = TypeScript
+whats app = WhatsApp
+scratch hot = scratch that

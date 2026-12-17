@@ -143,6 +143,8 @@ WORDS="$HOME/.config/voice-type-words.txt"
 WORDS_SRC="$HERE/voice-type/my-words.txt"
 [ -f "$WORDS_SRC" ] || WORDS_SRC="$HERE/voice-type/voice-type-words.example.txt"
 [ -f "$WORDS" ] || install -m 644 "$WORDS_SRC" "$WORDS"
+FIXES="$HOME/.config/voice-type-fixes.txt"
+[ -f "$FIXES" ] || install -m 644 "$HERE/voice-type/voice-type-fixes.example.txt" "$FIXES"
 
 # old always-on version from the first setup: remove so it does not run twice
 if [ -f "$CFG/pipewire.conf.d/60-aux-mic-enhanced.conf" ]; then

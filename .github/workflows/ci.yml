@@ -17,7 +17,9 @@ jobs:
       - name: Python files compile
         run: python3 -m py_compile voice-type/voice-type bin/aux-mic-jack tests/test_voice_type.py
       - name: GNOME extension syntax (node --check)
-        run: node --input-type=module --check < "gnome-extension/aux-mic-enhance@local/extension.js"
+        run: for f in gnome-extension/aux-mic-enhance@local/*.js; do node --input-type=module --check < "$f" || exit 1; done
+      - name: Popup tests
+        run: node tests/test_modes.js
       - name: Extension metadata is valid JSON
         run: python3 -c 'import json; json.load(open("gnome-extension/aux-mic-enhance@local/metadata.json"))'
       - name: Tests (no GPU or microphone needed)

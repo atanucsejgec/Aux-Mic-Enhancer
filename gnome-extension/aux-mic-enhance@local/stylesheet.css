@@ -1,1 +1,13 @@
 /* The icon colours are set in extension.js (_show), so panel themes cannot override them. */
+
+/* popup: hold the voice typing key */
+.voice-type-box { width: 460px; spacing: 4px; }
+.voice-type-title { font-weight: bold; font-size: 1.2em; text-align: center; padding-bottom: 10px; }
+.voice-type-row { padding: 10px 12px; border-radius: 10px; }
+.voice-type-row:hover { background-color: rgba(128, 128, 128, 0.18); }
+.voice-type-row:focus { background-color: rgba(128, 128, 128, 0.30); }
+.voice-type-check { margin-right: 10px; }
+.voice-type-detail { font-size: 0.9em; opacity: 0.75; }
+.voice-type-key-head { padding: 14px 12px 4px 12px; spacing: 10px; }
+.voice-type-key-field { padding: 0 12px; spacing: 8px; }
+.voice-type-small { padding: 6px 14px; }
