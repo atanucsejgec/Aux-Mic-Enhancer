@@ -1,0 +1,56 @@
+# Your own words for Page Up voice typing: names, products, technical terms.
+# One per line, spelled the way you want them typed. Lines starting with # are ignored.
+# Keep it short (about 40 words are used): Whisper reads this list before every phrase.
+# Changes apply the next time you press Page Up.
+#
+# Add a word here whenever Whisper types it wrong. Most important words first.
+
+# Your name
+Atanu Biswas
+
+# AI and tools
+Claude
+Claude Code
+GitHub
+README
+commit
+repo
+VS Code
+achrome
+
+# Android
+Android
+APK
+Gradle
+Kotlin
+Jetpack Compose
+Firebase
+emulator
+
+# Linux and this app
+Ubuntu
+GNOME
+PipeWire
+Whisper
+Aux Mic Enhancer
+GPU
+VRAM
+
+# Web and code
+Chrome extension
+JavaScript
+Python
+HTML
+CSS
+JSON
+API
+npm
+VPS
+
+# Your projects and apps
+Samropna
+CTPL
+WhatsApp
+SMS
+Google Drive
+payment gateway

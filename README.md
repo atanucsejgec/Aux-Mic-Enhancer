@@ -68,6 +68,7 @@ The installer finds whisper.cpp automatically, or pass `--whisper-dir <folder>`.
 - Say **"new line"**, **"new paragraph"**, **"scratch that"** (deletes the last phrase), **"clear"** / **"clear two"** / **"clear all"** (deletes words), **"copy"** (copies the selected text), **"paste"** (types what you copied last) or **"enter"** / **"send"** / **"done"** (press the
   Enter key) on their own, after a short pause.
 - Put names and technical terms in `~/.config/voice-type-words.txt`, one per line, and they are spelled your way.
+  A copy of the author's list is kept in `voice-type/my-words.txt`; `install.sh` uses it on a new computer (change it to your own words).
 - The mic switches off as soon as you stop. To keep it open for a moment, so the next Page Up is ready at once, set
   `VOICE_MIC_LINGER_S=45` in `~/.config/voice-type.conf`.
 
@@ -218,7 +219,7 @@ flowchart LR
 | `gnome-extension/aux-mic-enhance@local/` | `~/.local/share/gnome-shell/extensions/` |
 | `voice-type/voice-type` | `~/.local/bin/` |
 | `voice-type/voice-type.conf.example` | `~/.config/voice-type.conf` (only if missing) |
-| `voice-type/voice-type-words.example.txt` | `~/.config/voice-type-words.txt` (only if missing) |
+| `voice-type/my-words.txt` (or `voice-type-words.example.txt` if it is missing) | `~/.config/voice-type-words.txt` (only if missing) |
 
 ### Change it
 
