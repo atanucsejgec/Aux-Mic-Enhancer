@@ -2,6 +2,7 @@
 // No GNOME imports, so it can be tested on its own (tests/test_modes.js).
 
 export const DEFAULT_LANGS = ['bn-IN', 'hi-IN'];
+export const TRANSLATE = 'whisper translate';       // speak any language, get English
 
 /** The value of KEY=value in the text of voice-type.conf, or ''. */
 export function setting(conf, key) {
@@ -19,10 +20,17 @@ export function hotkeys(conf) {
     return down ? ['Page_Down', 'Page_Up'] : ['Page_Up', 'Page_Down'];
 }
 
-/** The saved line as one of the modes: 'whisper', 'gemini auto', 'gemini bn-IN'. */
+/** The saved line as one of the modes: 'whisper', 'whisper translate', 'gemini auto', 'gemini bn-IN'. */
 export function parseMode(line) {
-    const m = line.split('\n')[0].trim().match(/^gemini(?:\s+(auto|[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*))?$/);
+    const mode = line.split('\n')[0].trim();
+    if (/^whisper\s+translate$/.test(mode)) return TRANSLATE;
+    const m = mode.match(/^gemini(?:\s+(auto|[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*))?$/);
     return m ? `gemini ${m[1] ?? 'auto'}` : 'whisper';
+}
+
+/** Is one of these model files able to translate? The turbo, distil and English-only ones can't (as in voice-type). */
+export function canTranslate(files) {
+    return files.some(f => /^ggml-.*\.bin$/.test(f) && !/silero|turbo|distil|\.en\b/i.test(f));
 }
 
 /** The switches below the first line: {live, keepOn}. */
@@ -45,8 +53,11 @@ function languageName(code, inLocale) {
     }
 }
 
-/** The rows of the popup: [{mode, title, detail}]. VOICE_GEMINI_LANGS=bn-IN,hi-IN,ta-IN adds languages. */
-export function choices(conf, current) {
+/**
+ * The rows of the popup: [{mode, title, detail}]. VOICE_GEMINI_LANGS=bn-IN,hi-IN,ta-IN adds languages.
+ * whisper = is it installed?  translate = has it a model that can translate?
+ */
+export function choices(conf, current, {whisper = true, translate = false} = {}) {
     const whisperLang = setting(conf, 'VOICE_LANG') || 'en';
     const langs = setting(conf, 'VOICE_GEMINI_LANGS').split(/[\s,]+/)
         .filter(c => /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(c));
@@ -56,8 +67,10 @@ export function choices(conf, current) {
     const rows = [{
         mode: 'whisper',
         title: whisperLang === 'auto' ? 'Any language' : languageName(whisperLang, 'en'),
-        detail: 'Whisper, on this computer',
+        detail: whisper ? 'Whisper, on this computer' : 'Whisper, not installed',
     }];
+    if (translate || now === TRANSLATE)                                                  // (what is in use is always shown)
+        rows.push({mode: TRANSLATE, title: 'Any language → English', detail: 'Whisper translates, on this computer'});
     for (const code of new Set(codes)) {
         const own = languageName(code, code), english = languageName(code, 'en');
         rows.push({mode: `gemini ${code}`, title: own === english ? own : `${own}  (${english})`, detail: 'Google Gemini'});

@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Check an Aux Mic Enhance installation. Changes nothing, starts nothing, records nothing.
 #
-#   tools/check.sh        (the same as: ./install.sh --check)
+#   tools/check.sh        (the same as: ./install.sh --check, or aux-mic-enhance --check for the .deb package)
 #
 # Prints one line per check: ok, !! (works, but look at it) or xx (broken). Exit code 1 if anything is broken.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 EXT_UUID="aux-mic-enhance@local"
 bad=0
+# this folder with the source, or the .deb package (then the programs are in /usr)?
+if [ -d "$HERE/bin" ]; then PACKAGE=0; SETUP="./install.sh"; else PACKAGE=1; SETUP="aux-mic-enhance --setup"; fi
 if [ -t 1 ]; then G=$'\033[1;32m'; Y=$'\033[1;33m'; R=$'\033[1;31m'; N=$'\033[0m'; else G=""; Y=""; R=""; N=""; fi
 ok()   { printf '%s ok%s  %s\n' "$G" "$N" "$*"; }
 warn() { printf '%s !!%s  %s\n' "$Y" "$N" "$*"; }
@@ -39,6 +41,14 @@ same() {   # same <repo file> <installed file>
   elif cmp -s "$1" "$2"; then ok "up to date: $2"
   else warn "differs from this folder: $2  (run ./install.sh to update)"; fi
 }
+if [ $PACKAGE = 1 ]; then
+  for f in bin/aux-mic-toggle bin/aux-mic-jack bin/voice-type lib/systemd/user/aux-mic-enhanced.service lib/systemd/user/aux-mic-jack.service; do
+    if [ -e "/usr/$f" ]; then ok "installed: /usr/$f"; else fail "missing: /usr/$f  (install Aux-Mic-Enhancer.deb again)"; fi
+  done
+  for f in bin/aux-mic-toggle bin/voice-type "share/gnome-shell/extensions/$EXT_UUID"; do
+    [ -e "$HOME/.local/$f" ] && warn "an older copy in your home folder is used instead of the package: $HOME/.local/$f"
+  done
+else
 same "$HERE/bin/aux-mic-toggle" "$HOME/.local/bin/aux-mic-toggle"
 same "$HERE/bin/aux-mic-jack" "$HOME/.local/bin/aux-mic-jack"
 same "$HERE/voice-type/voice-type" "$HOME/.local/bin/voice-type"
@@ -46,29 +56,34 @@ same "$HERE/systemd/aux-mic-enhanced.service" "$HOME/.config/systemd/user/aux-mi
 same "$HERE/systemd/aux-mic-jack.service" "$HOME/.config/systemd/user/aux-mic-jack.service"
 case ":$PATH:" in *":$HOME/.local/bin:"*) ok "$HOME/.local/bin is in your PATH" ;;
   *) warn "$HOME/.local/bin is not in your PATH: run the commands with the full path" ;; esac
+fi
 PWCONF="$HOME/.config/pipewire/aux-mic-enhanced.conf"
 if [ -f "$PWCONF" ]; then
   MIC=$(grep -oP 'target\.object\s*=\s*"\Kalsa_input[^"]+' "$PWCONF" | head -1)
   if [ -z "$MIC" ]; then warn "no microphone named in $PWCONF"
   elif NODES=$(pw-dump 2>/dev/null) && grep -q "\"node.name\": \"$MIC\"" <<<"$NODES"; then ok "microphone: $MIC"
-  else warn "the microphone in the config is not there right now: $MIC  (other machine? run ./install.sh to pick one)"; fi
+  else warn "the microphone in the config is not there right now: $MIC  (other machine? run $SETUP to pick one)"; fi
 else
-  fail "not installed: $PWCONF  (run ./install.sh)"
+  fail "not installed: $PWCONF  (run $SETUP)"
 fi
 
 head_ "GNOME top-bar button"
 if command -v gnome-shell >/dev/null; then
   VER=$(gnome-shell --version | grep -oP '\d+' | head -1)
-  if grep -q "\"$VER\"" "$HERE/gnome-extension/$EXT_UUID/metadata.json"; then ok "GNOME Shell $VER is supported"
+  EXT="$HOME/.local/share/gnome-shell/extensions/$EXT_UUID"; META="$HERE/gnome-extension/$EXT_UUID/metadata.json"
+  if [ $PACKAGE = 1 ]; then META="/usr/share/gnome-shell/extensions/$EXT_UUID/metadata.json"; fi
+  if grep -q "\"$VER\"" "$META" 2>/dev/null; then ok "GNOME Shell $VER is supported"
   else warn "GNOME Shell $VER is not in the extension's list (add it to metadata.json and try)"; fi
-  EXT="$HOME/.local/share/gnome-shell/extensions/$EXT_UUID"
-  same "$HERE/gnome-extension/$EXT_UUID/extension.js" "$EXT/extension.js"
-  same "$HERE/gnome-extension/$EXT_UUID/takeback.js" "$EXT/takeback.js"
-  if [ -e "$EXT/extension.js" ] && ! cmp -s "$HERE/gnome-extension/$EXT_UUID/extension.js" "$EXT/extension.js"; then
-    warn "after updating the extension, log out and back in once"
+  if [ $PACKAGE = 0 ]; then
+    changed=0
+    for f in "$HERE/gnome-extension/$EXT_UUID"/*; do
+      same "$f" "$EXT/$(basename "$f")"
+      cmp -s "$f" "$EXT/$(basename "$f")" || changed=1
+    done
+    if [ $changed = 1 ]; then warn "after updating the extension, log out and back in once"; fi
   fi
   if gsettings get org.gnome.shell enabled-extensions 2>/dev/null | grep -q "$EXT_UUID"; then ok "extension is enabled"
-  else warn "extension is not enabled (run ./install.sh, then log out and in)"; fi
+  else warn "extension is not enabled (run $SETUP, then log out and in)"; fi
   if [ -x "$HOME/.local/bin/screen-lens" ]; then ok "Screen Lens found: Page Down opens it"
   else ok "Screen Lens not installed: Page Down stays a normal key"; fi
 else
@@ -83,8 +98,10 @@ get() {   # get KEY  -> value from the settings file, quotes removed, $HOME and 
   v=${v//\$HOME/$HOME}; v=${v/#\~/$HOME}
   printf '%s' "$v"
 }
-if [ ! -f "$VT_CONF" ]; then
-  warn "no $VT_CONF: voice typing is not set up. Get whisper.cpp with tools/setup-whisper.sh, then ./install.sh --whisper-dir <folder>"
+if [ ! -f "$VT_CONF" ] && [ -s "$HOME/.config/voice-type-gemini.key" ]; then
+  ok "voice typing uses Google Gemini (your key is saved); there is no Whisper on this computer"
+elif [ ! -f "$VT_CONF" ]; then
+  warn "no $VT_CONF: voice typing is not set up. Get whisper.cpp with tools/setup-whisper.sh, then $SETUP"
 else
   W=$(get WHISPER_DIR); W=${W:-$HOME/whisper}
   DEV=$(get WHISPER_DEVICE); DEV=${DEV:-0}

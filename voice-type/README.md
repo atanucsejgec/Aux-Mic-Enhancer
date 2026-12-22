@@ -68,6 +68,7 @@ words ("press the enter key" types exactly that).
 | "paste" | types the text you copied last (also "paste that"). Copied pictures or files: nothing. "scratch that" takes it back |
 | "clear all" | deletes only what voice typing typed into this window since you started it. Text you typed yourself stays, also when it comes after the dictated text (not in terminals, see below). After "enter", or a click into another window, there is nothing left to clear |
 | "enter", "send" or "done" | presses the real Enter key once: sends the chat message, submits the form, runs the command in a terminal |
+| "stop listening" | ends voice typing, like pressing Page Up (also "stop dictation", "stop typing"). What you say after it is not typed |
 
 - "enter" ("send" and "done" work the same) is deliberately strict, because it can send something: the word must be clearly spoken (not a click or
   a breath that Whisper guessed as "enter"), "enter, enter" does nothing special, and the window that had the focus
@@ -91,6 +92,9 @@ words ("press the enter key" types exactly that).
 **Hold** the voice typing key for half a second (or right-click the mic icon) to open a popup:
 
 - **English**: Whisper, on this computer. Nothing leaves it.
+- **Any language → English**: speak German, Hindi, Spanish ... and English is typed. Whisper translates, on this computer; nothing
+  leaves it. The row is there if you have a model that can translate: `ggml-small.bin`, `ggml-medium.bin` or
+  `ggml-large-v3-q5_0.bin` in `WHISPER_DIR/models`, not a *turbo*, *distil* or *.en* one.
 - **Bengali, Hindi, Any language**: Google's Gemini Transcribe. Every phrase you speak is **sent to Google** over the internet.
   Google may use what free-tier keys send to improve its products (see its terms).
 
@@ -104,6 +108,9 @@ Two switches in the same popup:
 
 You can open the popup while dictating: dictation goes on with the new choice when you close it.
 
+**If Google can't be reached** (no internet, limit used up), your words are not lost: Whisper on this computer types them, if it is
+installed. Google is tried again after 1 minute, and after more failures up to 10 minutes later.
+
 Gemini needs your own API key (from [Google AI Studio](https://aistudio.google.com/apikey)). Without one the field for it is
 open in the popup; later, **Change key** opens it again. A new key is checked with Google before it replaces the old one. It is
 saved in `~/.config/voice-type-gemini.key`, readable only by you. Limits usually belong to the Google project, so a
@@ -111,7 +118,7 @@ second key of the same project does not raise them.
 
 Other languages: `VOICE_GEMINI_LANGS=bn-IN,hi-IN,ta-IN` in `~/.config/voice-type.conf`. Your own words, corrections
 and spoken commands (in English) work with Gemini too. Holding the key needs a recent GNOME; where it is not supported, use
-the right click. The installer sets up the key only together with whisper.cpp, so install that first.
+the right click. It also works without whisper.cpp: right-click the mic icon, save your Gemini key, and the voice typing key is ready.
 
 ## Your own words
 
@@ -152,7 +159,10 @@ stops dictation.
 | `voice-type.conf.example` | settings, installed to `~/.config/voice-type.conf` |
 | `voice-type-words.example.txt` | your own words, installed to `~/.config/voice-type-words.txt` |
 | `voice-type-fixes.example.txt` | automatic corrections, installed to `~/.config/voice-type-fixes.txt` |
-| `../gnome-extension/.../extension.js` | catches Page Up, runs the engine, types the text and presses the keys |
+| `../gnome-extension/.../extension.js` | catches Page Up, runs the engine, shows its state in the top bar |
+| `../gnome-extension/.../typist.js` | types the text and does the spoken commands, one after the other, also when an app is slow |
+| `../gnome-extension/.../takeback.js` | works out what "scratch that", "clear" and "undo" change, and where a space belongs |
+| `../gnome-extension/.../chooser.js`, `modes.js` | the popup with the languages |
 | `../tests/test_voice_type.py` | tests of the engine with stand-in programs (no GPU or mic needed) |
 
 Try the engine alone in a terminal: `voice-type` (speak, then press Ctrl+C). Test with a file:
@@ -176,7 +186,7 @@ Try the engine alone in a terminal: `voice-type` (speak, then press Ctrl+C). Tes
 | `VOICE_FIXES_FILE` | `~/.config/voice-type-fixes.txt` | automatic corrections, `wrong = right` |
 | `VOICE_BEAM` | `5` (`1` with `WHISPER_DEVICE=cpu`) | how many possible sentences Whisper compares (beam search, 1-8). `1` = quick mode. With large-v3 on an RTX 3050 Ti, 5 took 0.1-0.4 s longer per phrase and 240 MB more GPU memory. If the GPU memory is full, the quick mode is used by itself |
 | `VOICE_PROMPT` | `1` | give Whisper your words and the previous phrase as a hint |
-| `VOICE_COMMANDS` | `1` | spoken commands ("new line", "new paragraph", "scratch that", "clear", "copy", "paste", "enter", "send", "done") |
+| `VOICE_COMMANDS` | `1` | spoken commands ("new line", "scratch that", "clear", "undo", "copy", "paste", "enter", "stop listening" and the others above) |
 | `VOICE_NEWLINE_KEY` | `shift-enter` | key for "new line": `shift-enter` or `enter` |
 | `VOICE_NEED_VOICE` | `1` | sound without a voice in it never reaches Whisper; `0` if you dictate in a whisper |
 
@@ -204,7 +214,7 @@ Then run `./install.sh --whisper-dir ~/whisper`. No GPU? Set `WHISPER_DEVICE=cpu
 
 ## Fake "Thank you." lines (fixed)
 
-On clips with no real speech, Whisper invents text: "Thank you.", "you", "The End". Three things stop it:
+On clips with no real speech, Whisper invents text: "Thank you.", "you", "The End". Five things stop it:
 
 1. **Switch-on pop:** the jack thumps when the mic opens, which happens at every Page Up. If the audio starts
    loud, it is skipped until it has been quiet for 300 ms.
@@ -225,10 +235,11 @@ Text that was dropped never resets the 1-minute auto-stop. Measurements are in
 
 ## Limits / ideas
 
-- **Page Up is taken over everywhere** while the extension is on, so apps no longer see it. Change `HOTKEY` in
-  `extension.js` to use another key.
-- Typing uses GNOME's input method where the app supports it, otherwise a virtual keyboard. A few apps (some games,
-  remote-desktop windows) may ignore it.
+- **Page Up is taken over everywhere** while the extension is on, so apps no longer see it. Set
+  `VOICE_KEY=Page_Down` to use that key instead.
+- Typing uses GNOME's input method where the app supports it, otherwise a virtual keyboard. What that can't type (Bengali,
+  accents, long texts) is pasted with Ctrl+V, and what you had copied is put back on the clipboard 1.5 seconds later. A few apps
+  (some games, remote-desktop windows) may ignore it.
 - If you already have whisper-cli built, add the server with the **same whisper.cpp version** so it can share the
   libraries: `git clone --depth 1 --branch v<version> ...` then `cmake --build build --target whisper-server` and copy
   `build/bin/whisper-server` into `WHISPER_DIR/bin/`.

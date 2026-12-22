@@ -66,11 +66,14 @@ The installer finds whisper.cpp automatically, or pass `--whisper-dir <folder>`.
 `tools/setup-whisper.sh`.
 
 - Say **"new line"**, **"new paragraph"**, **"scratch that"** (deletes the last phrase), **"clear"** / **"clear two"** / **"clear all"** (deletes words: "clear two" any words, "clear all" only dictated text), **"undo"** / **"restore"** (puts back what was cleared last), **"select all"**, **"copy"** (copies the selected text), **"paste"** (types what you copied last) or **"enter"** / **"send"** / **"done"** (press the
-  Enter key) on their own, after a short pause.
+  Enter key) on their own, after a short pause. **"stop listening"** ends voice typing.
 - Put names and technical terms in `~/.config/voice-type-words.txt`, one per line, and they are spelled your way.
   A copy of the author's list is kept in `voice-type/my-words.txt`; `install.sh` uses it on a new computer (change it to your own words).
 - **Hold Page Up** to switch language: English with Whisper on your computer, or Bengali, Hindi and others with Google Gemini
-  (your own API key; what you say is then sent to Google). **Google Transcribe Live** shows the words while you speak. [Details](voice-type/README.md#bengali-hindi-and-other-languages-google-gemini)
+  (your own API key; what you say is then sent to Google). **Google Transcribe Live** shows the words while you speak. If Google can't be reached,
+  Whisper takes over. [Details](voice-type/README.md#bengali-hindi-and-other-languages-google-gemini)
+- **Speak any language, get English**: choose "Any language → English" in the same popup. Whisper translates offline; it needs a
+  model such as `small`, `medium` or `large-v3` (not a *turbo* one).
 - Whisper keeps typing the same thing wrong? Add a line like `get hub = GitHub` to `~/.config/voice-type-fixes.txt`.
 - The mic switches off as soon as you stop. To keep it open for a moment, so the next Page Up is ready at once, set
   `VOICE_MIC_LINGER_S=45` in `~/.config/voice-type.conf`.
@@ -117,7 +120,7 @@ home folder.
 
 It picks the aux jack mic by itself. To pick another one, run `aux-mic-enhance --setup` in a terminal.
 Voice typing is optional and needs a speech model: run `/usr/share/aux-mic-enhance/tools/setup-whisper.sh`, then
-`aux-mic-enhance --setup`, then log out and in. Uninstall: `sudo apt remove aux-mic-enhance`.
+`aux-mic-enhance --setup`, then log out and in. Something not working? `aux-mic-enhance --check` lists what is missing. Uninstall: `sudo apt remove aux-mic-enhance`.
 
 ### Any Linux: from source
 

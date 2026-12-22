@@ -23,4 +23,4 @@ if command -v gnome-extensions >/dev/null; then
   gsettings set org.gnome.shell enabled-extensions "$new" 2>/dev/null
   rm -rf "$HOME/.local/share/gnome-shell/extensions/$EXT_UUID"
 fi
-echo "Aux Mic Enhance removed. (Your voice-typing settings in ~/.config/voice-type.conf and your words and corrections in ~/.config/voice-type-words.txt and voice-type-fixes.txt were kept, and your Gemini key, if you saved one, in ~/.config/voice-type-gemini.key.)"
+echo "Aux Mic Enhance removed. (Your voice-typing settings in ~/.config/voice-type.conf and your words and corrections in ~/.config/voice-type-words.txt and voice-type-fixes.txt were kept, and your Gemini key, if you saved one, in ~/.config/voice-type-gemini.key, and the language you chose in ~/.config/voice-type-mode.)"

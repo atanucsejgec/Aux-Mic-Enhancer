@@ -6,19 +6,24 @@ state() { systemctl --user is-active --quiet $svc && echo on || echo off; }
 want=${1:-toggle}
 no_ai="$HOME/.config/aux-mic-no-ai"
 ai_wanted() { [ -f "$HOME/.config/systemd/user/aux-mic-ai.service" ] && [ ! -e "$no_ai" ] && [ -z "${AUX_MIC_FROM_VOICE_TYPE:-}" ]; }
-# wait for a mic to appear and make it the default:  use <node name> <tenths of a second>
+# wait for a mic to appear and make it the default:  use <node name> <tenths of a second> <its service>
 use() {
   local id
   for _ in $(seq "$2"); do
     id=$(wpctl status | grep -m1 -oP "\\d+(?=\\. $1\\b)"); [ -n "$id" ] && { wpctl set-default "$id"; return; }
+    systemctl --user is-active --quiet "$3" || return 1     # it has ended: no mic will come
     sleep 0.1
   done
   return 1
 }
-start_ai() { systemctl --user start aux-mic-ai 2>/dev/null && use aux_mic_ai 30; }
+start_ai() { systemctl --user start aux-mic-ai 2>/dev/null && use aux_mic_ai 30 aux-mic-ai; }
+tell() {
+  [ -z "${AUX_MIC_QUIET:-}" ] && command -v notify-send >/dev/null && notify-send -i audio-input-microphone "Aux Mic Enhance" "$1"
+  echo "Aux Mic Enhance $1"
+}
 case "$want" in
   ai-off) mkdir -p "$HOME/.config"; : > "$no_ai"; systemctl --user stop aux-mic-ai 2>/dev/null
-    [ "$(state)" = on ] && use aux_mic_enhanced 30
+    [ "$(state)" = on ] && use aux_mic_enhanced 30 $svc
     echo "AI noise remover: off"; exit ;;
   ai-on) rm -f "$no_ai"
     [ "$(state)" = on ] && ai_wanted && start_ai
@@ -31,7 +36,10 @@ esac
 [ -z "${AUX_MIC_FROM_VOICE_TYPE:-}" ] && systemctl --user stop voice-type-mic-linger.service 2>/dev/null
 if [ "$want" = on ]; then
   systemctl --user start $svc
-  use aux_mic_enhanced 50
+  if ! use aux_mic_enhanced 50 $svc; then
+    tell "FAILED: the enhanced mic did not appear. To see why, run: journalctl --user -u $svc -n 20"
+    exit 1
+  fi
   # in a meeting, also the AI noise remover; if that does not start, the enhanced mic simply stays the default
   if ai_wanted; then start_ai || systemctl --user stop aux-mic-ai 2>/dev/null; fi
   msg="ON: meetings now get the cleaned-up mic"
@@ -39,5 +47,4 @@ else
   systemctl --user stop $svc
   msg="OFF: mic is closed until an app needs it"
 fi
-[ -z "$AUX_MIC_QUIET" ] && command -v notify-send >/dev/null && notify-send -i audio-input-microphone "Aux Mic Enhance" "$msg"
-echo "Aux Mic Enhance $msg"
+tell "$msg"

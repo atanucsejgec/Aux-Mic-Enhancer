@@ -8,7 +8,7 @@ import St from 'gi://St';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as ShellEntry from 'resource:///org/gnome/shell/ui/shellEntry.js';
-import {choices, modeFile, parseMode, parseSwitches, setting} from './modes.js';
+import {canTranslate, choices, modeFile, parseMode, parseSwitches, setting} from './modes.js';
 
 const config = name => GLib.build_filenamev([GLib.get_user_config_dir(), name]);
 const MODE_FILE = config('voice-type-mode');
@@ -20,6 +20,28 @@ export function readText(path) {
     } catch {
         return '';
     }
+}
+
+/** A path in voice-type.conf, which may start with ~ or $HOME. */
+const path = text => text.replace(/^(~|\$HOME|\$\{HOME\})(?=\/|$)/, GLib.get_home_dir());
+
+/** Is there a Gemini API key? */
+export function savedKey(conf = readText(CONF_FILE)) {
+    return readText(path(setting(conf, 'VOICE_GEMINI_KEY_FILE')) || config('voice-type-gemini.key')).trim() !== '';
+}
+
+/** What Whisper can do on this computer, for choices(): {whisper: is it installed?, translate: has it a model for that?} */
+function whisperHere(conf) {
+    const folder = path(setting(conf, 'WHISPER_DIR')) || GLib.build_filenamev([GLib.get_home_dir(), 'whisper']);
+    const files = [GLib.path_get_basename(path(setting(conf, 'WHISPER_MODEL')))];
+    try {
+        const list = Gio.File.new_for_path(`${folder}/models`)
+            .enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+        for (let info; (info = list.next_file(null));) files.push(info.get_name());
+        list.close(null);
+    } catch { /* no such folder */ }
+    const whisper = ['whisper-server', 'whisper-cli'].some(p => GLib.file_test(`${folder}/bin/${p}`, GLib.FileTest.IS_EXECUTABLE));
+    return {whisper, translate: whisper && canTranslate(files)};
 }
 
 // St.BoxLayout: "vertical" until GNOME 47, "orientation" from 48
@@ -38,15 +60,13 @@ class VoiceTypeChooser extends ModalDialog.ModalDialog {
         this._wanted = null;                         // a Gemini language that waits for a key
         this._cancel = new Gio.Cancellable();
 
-        const keyFile = setting(this._conf, 'VOICE_GEMINI_KEY_FILE').replace(/^(~|\$HOME)(?=\/)/, GLib.get_home_dir());
-        this._hasKey = readText(keyFile || config('voice-type-gemini.key')).trim() !== '';
+        this._hasKey = savedKey(this._conf);
 
         const box = column({style_class: 'voice-type-box'});
         this.contentLayout.add_child(box);
         box.add_child(new St.Label({text: 'Voice typing', style_class: 'voice-type-title'}));
 
-        const rows = choices(this._conf, this._mode);
-        for (const row of rows) {
+        for (const row of choices(this._conf, this._mode, whisperHere(this._conf))) {
             const button = this._row(row);
             box.add_child(button);
             if (row.mode === this._mode) this.setInitialKeyFocus(button);
@@ -128,7 +148,7 @@ class VoiceTypeChooser extends ModalDialog.ModalDialog {
     }
 
     _choose(mode) {
-        if (mode !== 'whisper' && !this._hasKey) {
+        if (mode.startsWith('gemini') && !this._hasKey) {
             this._wanted = mode;
             this._openField('This language needs a Gemini API key. Paste it here:');
             return;

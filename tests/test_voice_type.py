@@ -145,6 +145,12 @@ class Commands(unittest.TestCase):
         for t in ("Paste the link here.", "tomato paste", "Copy and paste."):
             self.assertIsNone(vt.command_for(t), t)
 
+    def test_stop_listening(self):
+        for t in ("Stop listening.", "stop listening", "Stop dictation.", "Stop voice typing.", "Stop typing."):
+            self.assertEqual(vt.command_for(t), "stop", t)
+        for t in ("Stop.", "Stop it.", "Please stop listening to him.", "Stop listening to music.", "Don't stop typing."):
+            self.assertIsNone(vt.command_for(t), t)
+
     def test_clear(self):
         for t, want in (("Clear.", "1"), ("clear one", "1"), ("Clear two.", "2"), ("Clear 2", "2"), ("Clear to.", "2"),
                         ("Clear, too.", "2"), ("Clear three", "3"), ("Clear 3 words.", "3"), ("clear four", "4"),
@@ -214,6 +220,12 @@ class TakeBack(unittest.TestCase):
         self.assertEqual(self.take(two, "last", "One. Two."), (5, "One.", True, 0, ""))
         self.assertEqual(self.take(two, "last", "One. Two. hand"), (10, "One.", True, 0, " hand"))
         self.assertEqual(self.take(two, "last"), (5, "One.", True, 0, ""))
+
+    def test_text_longer_than_apps_tell(self):
+        long = [self.e("a" * 3000, False), self.e(" " + "b" * 3000)]
+        self.assertEqual(self.take(long, "all", "a" * 999 + " " + "b" * 3000), (6001, "", False, 0, ""))
+        self.assertEqual(self.take(long, "last", "b" * 2500), (3001, "a" * 3000, True, 0, ""))
+        self.assertEqual(self.take(long, "last", "a" * 999 + " " + "b" * 3000 + " hand"), (3006, "a" * 3000, True, 0, " hand"))
 
     def test_app_does_not_tell_its_text(self):
         two = [self.e("Hello there.", False), self.e(" How are you?")]
@@ -318,6 +330,15 @@ class Hint(unittest.TestCase):
         self.assertEqual(vt.clean_text(" [BLANK_AUDIO]  Hello \n (music) there "), "Hello there")
         self.assertEqual(vt.clean_text("It’s “fine” — really…"), "It's \"fine\" - really...")
 
+    def test_only_descriptions_of_sounds_are_removed(self):
+        for t in ("Call print(x) twice.", "The array a[0] is empty.", "It costs 50 (fifty) rupees.", "Use [square] brackets.",
+                  "Sound(1) and noise[2] are names.", "He left (speaking of which, call him)."):
+            self.assertEqual(vt.clean_text(t), t)
+        for t in (" [BLANK_AUDIO]", "(upbeat music)", "[Music] (applause)", "(speaking in foreign language).", "[inaudible]", "[ Silence ]"):
+            self.assertEqual(vt.clean_text(t), "", t)
+        self.assertEqual(vt.clean_text("Hello. [Music]"), "Hello.")
+        self.assertEqual(vt.clean_text("Hello (laughs) there."), "Hello there.")
+
 
 class Diagnostics(unittest.TestCase):
     LIST = ("ggml_vulkan: Found 2 Vulkan devices:\n"
@@ -391,6 +412,15 @@ class Settings(unittest.TestCase):
             self.assertEqual(vt.number(cfg, "VOICE_PAUSE_MS", 700), 700.0)      # "abc" does not crash it
             self.assertEqual(vt.number(cfg, "VOICE_IDLE_STOP_S", 60), 60.0)
 
+    def test_an_odd_character_does_not_make_a_file_unreadable(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "list.txt")
+            with open(path, "wb") as f:
+                f.write(b"\xef\xbb\xbfPipeWire\ncaf\xe9\nget hub = GitHub\n")          # a Windows editor: BOM, Latin-1
+            self.assertEqual(vt.read_lines(path)[0], "PipeWire")
+            self.assertEqual(vt.list_words(path, 1000)[0], "PipeWire")
+            self.assertEqual(vt.load_fixes(path), {"get hub": "GitHub"})
+
 
 class Cutting(unittest.TestCase):
     def run_seg(self, data, **kw):
@@ -424,6 +454,58 @@ class Cutting(unittest.TestCase):
         self.assertEqual([e[0] for e in ev], ["ready", "phrase"])        # the pop itself is not a phrase
         loud_forever = self.run_seg(hiss(4000, level=20000))[0]
         self.assertTrue(loud_forever.ready)                              # gives up waiting after 3 s
+
+    @staticmethod
+    def places(data, phrases):
+        """Where each phrase is in the recording: [(first byte, last byte)]."""
+        out, at = [], 0
+        for p in phrases:
+            at = data.index(p, max(0, at - len(p)))
+            out.append((at, at + len(p)))
+        return out
+
+    def test_long_speech_is_cut_between_two_words(self):
+        # 40 s of speech with short gaps between the words, and a slightly longer one (240 ms) now and then
+        word, rnd = [], random.Random(5)
+        for i in range(90):
+            word.append(hiss(390, level=5000 + rnd.randrange(3000), seed=i) + silence(240 if i % 9 == 8 else 30))
+        data = silence(600) + b"".join(word) + silence(1000)
+        phrases = [e[1] for e in self.run_seg(data)[1] if e[0] == "phrase"]
+        self.assertGreaterEqual(len(phrases), 2)
+        places = self.places(data, phrases)
+        for (_, end), (start, _) in zip(places, places[1:]):
+            self.assertEqual(start, end, "nothing is lost and nothing is in two phrases")
+            self.assertLess(vt.db(array.array("h", data[end - 1920:end])), -60, "the cut is in a gap, not in a word")
+        self.assertLessEqual(max(len(p) for p in phrases), 25 * RATE * 2)
+
+    def test_speech_without_any_pause_is_cut_at_the_quietest_spot(self):
+        # 40 s without a gap that counts as a pause: only 60 ms, all 700 ms
+        data = silence(600) + b"".join(hiss(640, seed=i) + silence(60) for i in range(58)) + silence(1000)
+        phrases = [e[1] for e in self.run_seg(data)[1] if e[0] == "phrase"]
+        self.assertEqual(len(phrases), 2)
+        (_, end), (start, _) = self.places(data, phrases)
+        self.assertEqual(start, end, "nothing is lost and nothing is in two phrases")
+        self.assertLess(vt.db(array.array("h", data[end - 640:end + 640])), -20, "the cut is next to a gap")
+        self.assertIn(hiss(640, seed=57)[-3200:], phrases[1], "and the last word is there")
+        # Google's live connection has heard the sound already: no carrying over, but longer phrases
+        phrases = [e[1] for e in self.run_seg(data, max_s=60, split=False)[1] if e[0] == "phrase"]
+        self.assertEqual(len(phrases), 1)
+
+    def test_no_sound_is_in_two_phrases(self):
+        # with a short pause setting the 300 ms before a phrase used to reach back into the one before it
+        data = silence(600) + b"".join(hiss(600, seed=i) + silence(180) for i in range(4)) + silence(600)
+        phrases = [e[1] for e in self.run_seg(data, pause_ms=150)[1] if e[0] == "phrase"]
+        self.assertEqual(len(phrases), 4)
+        places = self.places(data, phrases)
+        for (_, end), (start, _) in zip(places, places[1:]):
+            self.assertGreaterEqual(start, end)
+
+    def test_a_click_does_not_cost_the_start_of_the_next_phrase(self):
+        click = pcm([20000] * 200) + silence(20)
+        spoken = hiss(700, seed=9)
+        data = silence(600) + click + silence(690) + spoken + silence(1000)
+        phrase = [e[1] for e in self.run_seg(data)[1] if e[0] == "phrase"][-1]
+        self.assertGreaterEqual(phrase.index(spoken[:3200]), 2 * RATE // 5, "at least 200 ms before the first word")
 
     def test_phrase_being_spoken_at_stop(self):
         seg, ev = self.run_seg(silence(600) + voice(900))
@@ -467,13 +549,20 @@ STUBS = {
     "pw-record": r'''
         #!/usr/bin/env python3
         # stands in for the microphone: plays $STUB_AUDIO (if any) at real speed, then silence for ever
-        import os, sys, time, wave
-        with open(os.environ["STUB_LOG"], "a") as f:
-            f.write("pw-record " + " ".join(sys.argv[1:]) + "\n")
+        import os, signal, sys, time, wave
+        def log(line):
+            with open(os.environ["STUB_LOG"], "a") as f:
+                f.write(line + "\n")
+        def end(*_):
+            log(f"recorder ended after {pos / 32000:.2f} s of sound at {time.time():.3f}")
+            os._exit(0)
+        pos = 0
+        signal.signal(signal.SIGTERM, end)
+        log("pw-record " + " ".join(sys.argv[1:]))
         data = b""
         if os.environ.get("STUB_AUDIO"):
             w = wave.open(os.environ["STUB_AUDIO"]); data = w.readframes(w.getnframes())
-        out, pos = sys.stdout.buffer, 0
+        out = sys.stdout.buffer
         while True:
             chunk = data[pos:pos + 960] or b"\0" * 960
             pos += 960
@@ -486,10 +575,15 @@ STUBS = {
 }
 WHISPER_CLI = r'''
     #!/bin/sh
-    # stands in for whisper-cli: "hears" whatever $STUB_HEARS says
+    # stands in for whisper-cli: "hears" whatever $STUB_HEARS says; a "|" separates what it hears in the 1st, 2nd, ... phrase
+    for wav; do :; done
     echo "whisper-cli $*" >> "$STUB_LOG"
+    echo "heard $(( ($(wc -c < "$wav") - 44) / 32 )) ms" >> "$STUB_LOG"
     [ -n "${STUB_CLI_FAIL:-}" ] && { echo "error: failed to initialize whisper context" >&2; exit 3; }
-    printf '%s\n' "${STUB_HEARS:-Hello world.}"
+    sleep "${STUB_CLI_SLEEP:-0}"
+    n=$(grep -c '^whisper-cli' "$STUB_LOG")
+    text=$(printf '%s' "${STUB_HEARS:-Hello world.}" | cut -d'|' -f"$n")
+    printf '%s\n' "$text"
 '''
 
 
@@ -550,6 +644,9 @@ class FakeGemini:
             def answer(self, body):
                 owner.requests.append((self.path, self.headers["x-goog-api-key"], body))
                 code = codes.pop(0) if codes else 200
+                if code == "cut off":                    # the connection breaks in the middle of the answer
+                    self.send_response(200); self.send_header("Content-Length", "500"); self.end_headers()
+                    self.wfile.write(b'{"steps": ['); return
                 reply = {"steps": [{"type": "model_output", "content": [{"type": "text", "text": text}]}]} if text else {"steps": []}
                 if code != 200:
                     reply = {"error": {"code": code, "message": "no"}}
@@ -627,6 +724,9 @@ class FakeLive:
             elif "activityEnd" in m:
                 self.turns.append(audio)
                 if self.fail == "silent":
+                    continue
+                if self.fail == "no final text":
+                    send({"serverContent": {"generationComplete": True}})
                     continue
                 finished += 1
                 if finished == 1:                        # like the real one: no text for later phrases of a connection
@@ -777,6 +877,69 @@ class Engine(unittest.TestCase):
         self.assertIn("voice-type.conf", errors[0])
         self.assertEqual(out[-1], "STATUS stopped")
 
+    def test_a_recorder_that_can_not_start_is_explained(self):
+        os.remove(self.bin + "/pw-record")
+        for tool in ("python3", "sleep", "rm", "sh", "env"):
+            os.symlink(shutil.which(tool), f"{self.bin}/{tool}")
+        p = self.start(PATH=self.bin)
+        out = p.communicate(timeout=30)[0].splitlines()
+        self.assertTrue([l for l in out if l.startswith("ERROR") and "pw-record" in l], out)
+        self.assertFalse(os.path.exists(self.state + "/enhance-on"), "the mic is given back")
+
+    def test_a_microphone_that_goes_away_is_explained(self):
+        write_exe(self.bin + "/pw-record", "#!/bin/sh\nhead -c 32000 /dev/zero\necho 'error: connection lost' >&2\nexit 1\n")
+        out = self.start().communicate(timeout=30)[0].splitlines()
+        errors = [l for l in out if l.startswith("ERROR")]
+        self.assertEqual(len(errors), 1, out)
+        self.assertIn("connection lost", errors[0])
+        self.assertEqual(out[-1], "STATUS stopped")
+
+    def test_nothing_ends_it_without_a_word(self):
+        p = self.start(XDG_RUNTIME_DIR=self.dir + "/nowhere")
+        out = p.communicate(timeout=30)[0].splitlines()
+        self.assertTrue(out[-1].startswith("ERROR "), out)
+
+    def test_odd_characters_in_the_settings(self):
+        with open(self.home + "/.config/voice-type.conf", "wb") as f:
+            f.write(b"# caf\xe9\nVOICE_LANG=de\n")
+        self.assertIn("TEXT Hello world.", self.run_file(self.SPOKEN)[1])
+        self.assertTrue([l for l in self.logged() if l.startswith("whisper-cli") and " -l de " in l])
+
+    def test_the_end_of_each_phrase_is_announced_at_once(self):
+        # Whisper still works on the first phrase when the second one ends. The extension must know now, not later,
+        # in which window it was said ("send" and "enter" only work there)
+        path = os.path.join(self.dir, "mic.wav")
+        write_wav(path, silence(600) + voice(700) + silence(900) + voice(700) + silence(900))
+        p = self.start(STUB_AUDIO=path, STUB_CLI_SLEEP="2.5")
+        self.wait_line(p, "TEXT Hello world.")
+        lines = self.wait_line(p, "TEXT Hello world.")
+        self.assertNotIn("STATUS spoken", lines, "the second phrase was announced before the first one was typed")
+        code, out = self.run_file(self.SPOKEN * 3)
+        self.assertEqual(out.count("STATUS spoken"), 3)
+        for i, line in enumerate(out):                   # always before the work on it starts
+            if line == "STATUS transcribing" and i > 1:
+                self.assertGreaterEqual(out[:i].count("STATUS spoken"), out[2:i + 1].count("STATUS transcribing"))
+
+    def test_help_and_wrong_options_never_open_the_microphone(self):
+        for option, code in (("--help", 0), ("-h", 0), ("--version", 2), ("on", 2)):
+            p = subprocess.run([sys.executable, ENGINE, option], env=self.env, capture_output=True, text=True, timeout=5)
+            self.assertEqual(p.returncode, code, option)
+            self.assertIn("voice-type", p.stdout + p.stderr)
+        self.assertEqual(self.logged(), [])
+
+    def test_stop_listening(self):
+        path = os.path.join(self.dir, "mic.wav")
+        write_wav(path, self.SPOKEN * 3)
+        hears = "Hello world.|Stop listening.|Not for you."
+        for env in ({"STUB_AUDIO": path, "STUB_SPEED": "4"}, {"VOICE_SOURCE": "none", "VOICE_INPUT_FILE": path}):
+            open(self.log, "w").close()
+            out = self.start(STUB_HEARS=hears, **env).communicate(timeout=30)[0].splitlines()
+            self.assertEqual([l for l in out if not l.startswith("STATUS")], ["TEXT Hello world."], out)
+            self.assertEqual(out[-1], "STATUS stopped")
+            self.assertNotIn("STATUS timeout", out)
+        code, out = self.run_file(self.SPOKEN, STUB_HEARS="Stop listening.", VOICE_COMMANDS="0")
+        self.assertIn("TEXT Stop listening.", out)
+
     def test_missing_whisper(self):
         code, out = self.run_file(self.SPOKEN, WHISPER_DIR=self.dir + "/nowhere")
         self.assertEqual(code, 1)
@@ -854,6 +1017,50 @@ class Engine(unittest.TestCase):
         self.assertIn("TEXT Hello PipeWire.", self.run_file(self.SPOKEN)[1])
         self.assertIn("UNDO", self.run_file(self.SPOKEN, STUB_HEARS="Scratch hot.")[1])
 
+    # -- any language in, English out
+    def test_which_models_can_translate(self):
+        for name, can in (("ggml-large-v3-q5_0.bin", True), ("ggml-small.bin", True), ("ggml-large-v3-turbo-q5_0.bin", False),
+                          ("ggml-base.en.bin", False), ("ggml-small.en-q5_1.bin", False), ("ggml-distil-large-v3.bin", False)):
+            self.assertEqual(vt.can_translate("/x.en/turbo/" + name), can, name)
+
+    def translate(self, model="", **env):
+        with open(self.home + "/.config/voice-type-mode", "w") as f:
+            f.write("whisper translate\n")
+        code, out = self.run_file(self.SPOKEN, WHISPER_MODEL=model and f"{self.whisper}/models/{model}", VOICE_LANG="bn", **env)
+        return code, out, [l for l in self.logged() if l.startswith("whisper-cli")]
+
+    def test_translation(self):
+        code, out, asked = self.translate()
+        self.assertIn("TEXT Hello world.", out)
+        self.assertIn(" -l auto ", asked[0])
+        self.assertIn(" -tr ", asked[0])
+        code, out = self.run_file(self.SPOKEN, VOICE_MODE="whisper")
+        self.assertNotIn(" -tr ", self.logged()[-2])
+
+    def test_translation_by_the_server(self):
+        server = FakeServer()
+        with open(self.home + "/.config/voice-type-mode", "w") as f:
+            f.write("whisper translate\n")
+        self.with_server(server, self.SPOKEN)
+        real = [r for r in server.requests if 'name="temperature"' in r]
+        self.assertRegex(real[0], r'name="translate"\s+true')
+        self.assertRegex(real[0], r'name="language"\s+auto')
+
+    def test_translation_needs_a_model_that_can(self):
+        for name in ("ggml-large-v3-turbo.bin", "ggml-base.en.bin"):
+            open(f"{self.whisper}/models/{name}", "w").close()
+        os.remove(self.whisper + "/models/ggml-test.bin")
+        code, out, asked = self.translate("ggml-large-v3-turbo.bin")
+        self.assertEqual((code, asked), (1, []))
+        self.assertIn("can't translate", out[-1])
+        for name, size in (("ggml-small.bin", 10), ("ggml-large-v3.bin", 20)):
+            with open(f"{self.whisper}/models/{name}", "w") as f:
+                f.write("x" * size)
+        code, out, asked = self.translate("ggml-large-v3-turbo.bin")
+        self.assertIn("/models/ggml-large-v3.bin", asked[0], "the best one in the folder that can")
+        code, out, asked = self.translate("ggml-small.bin")
+        self.assertIn("/models/ggml-small.bin", asked[-1], "the chosen model, if it can")
+
     # -- Gemini
     KEY = "test-key-" + "x" * 30
 
@@ -897,7 +1104,7 @@ class Engine(unittest.TestCase):
 
     def test_gemini_problems_are_explained_and_the_key_is_never_shown(self):
         for codes, words in (([429], "limit"), ([400], "could not"), ([403], "does not accept"), ([503, 503], "not available")):
-            code, out = self.gemini(FakeGemini(codes=codes))
+            code, out = self.gemini(FakeGemini(codes=codes), WHISPER_DIR="/nowhere")
             errors = [l for l in out if l.startswith("ERROR")]
             self.assertEqual(len(errors), 1, out)
             self.assertIn(words, errors[0])
@@ -905,7 +1112,52 @@ class Engine(unittest.TestCase):
             self.assertFalse([l for l in out if l.startswith("TEXT")])
         self.assertTrue([l for l in self.gemini(FakeGemini(codes=[503]))[1] if l.startswith("TEXT")], "tried again once")
         gone = FakeGemini(); gone.close()
-        self.assertTrue([l for l in self.run_file(self.SPOKEN, VOICE_GEMINI_URL=gone.url) if "Can't reach Google" in str(l)])
+        self.assertTrue([l for l in self.run_file(self.SPOKEN, VOICE_GEMINI_URL=gone.url, WHISPER_DIR="/nowhere")[1]
+                         if "Can't reach Google" in l])
+
+    def test_whisper_takes_over_when_google_can_not(self):
+        for codes, words in (([429], "limit"), ([403], "does not accept"), ([503, 503], "not available"), ([400], "could not")):
+            open(self.log, "w").close()
+            code, out = self.gemini(FakeGemini(codes=codes))
+            self.assertIn("TEXT Hello world.", out, "the phrase is not lost")
+            errors = [l for l in out if l.startswith("ERROR")]
+            self.assertEqual(len(errors), 1, out)
+            self.assertIn(words, errors[0])
+            self.assertIn("Whisper on this computer", errors[0])
+            self.assertIn(" -l bn ", [l for l in self.logged() if l.startswith("whisper-cli")][0])
+        self.gemini(FakeGemini(codes=[429]), "gemini auto")
+        self.assertIn(" -l auto ", [l for l in self.logged() if l.startswith("whisper-cli")][-1])
+        self.gemini(FakeGemini(codes=[429]), "gemini kok-IN")          # a language Whisper does not know
+        self.assertIn(" -l auto ", [l for l in self.logged() if l.startswith("whisper-cli")][-1])
+
+    def test_google_is_left_alone_for_a_while_after_a_failure(self):
+        for codes, requests in (([503] * 9, 2), ([403] * 9, 1), ([429] * 9, 1), ([400], 3)):
+            server = FakeGemini(text="From Google.", codes=codes)
+            code, out = self.gemini(server, data=self.SPOKEN * 3)
+            self.assertEqual(len([l for l in out if l.startswith("TEXT")]), 3, out)
+            self.assertEqual(len(server.requests), requests, codes)
+            self.assertEqual(out.count("TEXT From Google."), 2 if codes == [400] else 0)
+
+    def test_an_answer_that_breaks_off_is_asked_for_again(self):
+        code, out = self.gemini(FakeGemini(text="From Google.", codes=["cut off"]))
+        self.assertIn("TEXT From Google.", out)
+        self.assertFalse([l for l in out if l.startswith("ERROR")], out)
+
+    def test_a_silent_network_is_not_asked_twice(self):
+        # connections that are never answered, and connections that are never even accepted
+        for full in (False, True):
+            hole = socket.create_server(("127.0.0.1", 0), backlog=0)
+            others = [socket.socket() for _ in range(3 if full else 0)]
+            for s in others:
+                s.setblocking(False); s.connect_ex(hole.getsockname())
+            cfg = {"VOICE_GEMINI_URL": "http://127.0.0.1:%d" % hole.getsockname()[1], "VOICE_GEMINI_MODEL": "m", "VOICE_PROMPT": "0",
+                   "VOICE_WORDS_FILE": "", "VOICE_MODE": "gemini"}
+            t0 = time.time()
+            with self.assertRaisesRegex(vt.WhisperError, "Can't reach Google"):
+                vt.Gemini(cfg, "key").request("/x", {}, timeout=0.6)
+            self.assertLess(time.time() - t0, 1.1)
+            for s in (*others, hole):
+                s.close()
 
     def test_gemini_without_a_key(self):
         code, out = self.gemini(FakeGemini(), key=None)
@@ -944,11 +1196,35 @@ class Engine(unittest.TestCase):
         self.assertEqual((live.turns, recordings), ([], []))
 
     def test_live_problems_fall_back_to_the_recording(self):
-        for fail in ("refuse", "hang up", "silent"):
-            out, recordings = self.run_live(FakeLive(fail=fail))
+        for fail in ("refuse", "hang up", "silent", "no final text"):
+            out, recordings = self.run_live(FakeLive(fail=fail), VOICE_GEMINI_LIVE_WAIT_S="1")
             self.assertIn("TEXT From the recording.", out, fail)
             self.assertEqual(len(recordings), 1)
             self.assertFalse([l for l in out if l.startswith("ERROR")], out)
+
+    def test_a_dead_live_connection_costs_time_only_once(self):
+        live = FakeLive(fail="silent")
+        t0 = time.time()
+        out, recordings = self.run_live(live, self.SPOKEN * 4, VOICE_GEMINI_LIVE_WAIT_S="1.5")
+        self.assertEqual(out.count("TEXT From the recording."), 4, out)
+        self.assertLess(time.time() - t0, 4.5)
+
+    def test_a_long_noise_is_looked_at_only_once(self):
+        # the live connection wants to know early if a phrase has a voice in it; that must stay cheap
+        looked, real = [], vt.voice_evidence
+        cfg = {"VOICE_GEMINI_LIVE_URL": "ws://127.0.0.1:9/x", "VOICE_GEMINI_LIVE_MODEL": "m"}
+        live = vt.Live(cfg, type("G", (), {"key": "k", "language": "auto", "words": []})(), lambda w: None)
+        seg = vt.Segmenter()
+        try:
+            vt.voice_evidence = lambda pcm, enough=None: (looked.append(len(pcm)), real(pcm, enough))[1]
+            data = silence(600) + (hiss(500, level=9000) + silence(210)) * 14          # 10 s
+            for f in frames(data):
+                seg.feed(f); live.follow(seg)
+        finally:
+            vt.voice_evidence = real
+        self.assertTrue(seg.phrase and looked)
+        self.assertLess(sum(looked), 1.5 * len(data))
+        self.assertIsNone(live.turn, "noise is not sent")
 
     def test_switches_in_the_mode_file(self):
         path = self.home + "/.config/voice-type-mode"
@@ -1016,6 +1292,20 @@ class Engine(unittest.TestCase):
             self.assertFalse(subprocess.run(["pgrep", "-f", os.path.join(self.bin, "pw-record")],
                                             capture_output=True).stdout, "the recorder is still running")
 
+    def test_the_end_of_the_last_word_is_not_cut_off(self):
+        # the last moment of sound is still on its way from the microphone when the key is pressed
+        path = os.path.join(self.dir, "mic.wav")
+        write_wav(path, silence(600) + voice(8000))
+        for env, least, most in (({"STUB_AUDIO": path}, 0.2, 0.6), ({}, 0, 0.18)):
+            p = self.start(**env)
+            self.wait_line(p, "STATUS listening")
+            time.sleep(1.2)
+            t = time.time()
+            p.send_signal(signal.SIGTERM)
+            p.communicate(timeout=30)
+            ended = float([l for l in self.logged() if l.startswith("recorder ended")][-1].split()[-1])
+            self.assertTrue(least - 0.01 <= ended - t <= most, f"{'speaking' if env else 'silent'}: {ended - t:.2f} s")
+
     def test_with_linger_early_stop_switches_off_at_once_and_normal_stop_lingers(self):
         log = self.stop_after(0.1, STUB_TOGGLE_SLEEP="0.5", VOICE_MIC_LINGER_S="45")       # never got as far as listening
         self.assertTrue([l for l in log if l.startswith("aux-mic-toggle off")], log)
@@ -1068,16 +1358,33 @@ class Engine(unittest.TestCase):
         self.assertEqual(out.splitlines()[-2:], ["STATUS timeout", "STATUS stopped"])
         self.assertTrue([l for l in self.logged() if l.startswith("notify-send")])
 
+    def auto_stop(self, sound, seconds, speed, **env):
+        """Runs until it stops by itself: (its lines, how many seconds of sound it listened to)."""
+        path = os.path.join(self.dir, "mic.wav")
+        write_wav(path, sound)
+        p = self.start(VOICE_IDLE_STOP_S=str(seconds), STUB_SPEED=str(speed), STUB_AUDIO=path, **env)
+        out = p.communicate(timeout=40)[0].splitlines()
+        self.assertIn("STATUS timeout", out)
+        return out, float([l for l in self.logged() if l.startswith("recorder ended")][-1].split()[3])
+
     def test_fake_text_does_not_reset_the_auto_stop(self):
         # noise bursts that Whisper "hears" as "Thank you." must not keep dictation running
-        path = os.path.join(self.dir, "mic.wav")
-        write_wav(path, (silence(500) + hiss(600) + silence(900)) * 8)
-        p = self.start(VOICE_IDLE_STOP_S="3", STUB_SPEED="4", STUB_AUDIO=path, STUB_HEARS="Thank you.", VOICE_NEED_VOICE="0")
-        t0 = time.time()
-        out, _ = p.communicate(timeout=40)
-        self.assertIn("STATUS timeout", out.splitlines())
-        self.assertFalse([l for l in out.splitlines() if l.startswith("TEXT")])
-        self.assertLess(time.time() - t0, 6)
+        out, heard = self.auto_stop((silence(500) + hiss(600) + silence(900)) * 15, 5, 4, STUB_HEARS="Thank you.", VOICE_NEED_VOICE="0")
+        self.assertFalse([l for l in out if l.startswith("TEXT")])
+        self.assertLess(heard, 12)
+
+    def test_noise_does_not_reset_the_auto_stop(self):
+        for sound in ((silence(500) + hiss(600) + silence(900)) * 15, (hiss(500, level=9000) + silence(210)) * 42):
+            out, heard = self.auto_stop(sound, 5, 6)                 # bursts; and noise without any pause
+            self.assertFalse([l for l in out if l.startswith("TEXT")])
+            self.assertLess(heard, 12)
+
+    def test_auto_stop_waits_for_the_end_of_a_sentence(self):
+        # the time is up at 4 s, in the middle of a sentence
+        out, heard = self.auto_stop(silence(2800) + voice(4000) + silence(1000), 4, 3)
+        self.assertEqual(out.count("TEXT Hello world."), 1)
+        self.assertGreaterEqual(int([l for l in self.logged() if l.startswith("heard")][0].split()[1]), 4000, "it was heard to its end")
+        self.assertGreater(heard, 10, "and the time starts again after it")
 
     # -- keeping the mic open between dictations
     def test_linger_switches_off_afterwards(self):
@@ -1118,18 +1425,20 @@ class Engine(unittest.TestCase):
 class Toggle(unittest.TestCase):
     """A click or command by the user cancels voice typing's pending switch-off; voice typing's own calls don't."""
 
-    def run_toggle(self, arg, **env):
+    def run_toggle(self, arg, mic="aux_mic_enhanced", code=0, **env):
         d = tempfile.mkdtemp(prefix="toggle-test-")
         try:
             log = os.path.join(d, "log")
             for name in ("systemctl", "wpctl", "notify-send"):
                 write_exe(os.path.join(d, name), f'#!/bin/sh\necho "{name} $*" >> "{log}"\n'
                           + ('[ "$1 $2" = "--user is-active" ] && exit 3\n' if name == "systemctl" else "")
-                          + ('echo " 77. aux_mic_enhanced"\n' if name == "wpctl" else ""))
+                          + (f'echo " 77. {mic}"\n' if name == "wpctl" else ""))
             e = {"PATH": d + ":/usr/bin:/bin", "HOME": d, **env}
             for name in ("systemctl", "wpctl", "notify-send"):
                 self.assertEqual(shutil.which(name, path=e["PATH"]), os.path.join(d, name))
-            subprocess.run([os.path.join(REPO, "bin", "aux-mic-toggle"), arg], env=e, check=True, capture_output=True, timeout=30)
+            r = subprocess.run([os.path.join(REPO, "bin", "aux-mic-toggle"), arg], env=e, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+            self.out = r.stdout
             with open(log) as f:
                 return f.read().splitlines()
         finally:
@@ -1145,8 +1454,83 @@ class Toggle(unittest.TestCase):
             self.assertNotIn("systemctl --user stop voice-type-mic-linger.service", log)
             self.assertFalse([l for l in log if l.startswith("notify-send")])
 
+    def test_on_says_so_when_the_mic_does_not_come(self):
+        t0 = time.time()
+        log = self.run_toggle("on", mic="another_mic", code=1)
+        self.assertIn("FAILED", self.out)
+        self.assertIn("journalctl --user -u aux-mic-enhanced", self.out)
+        self.assertTrue([line for line in log if line.startswith("notify-send") and "FAILED" in line], log)
+        self.assertLess(time.time() - t0, 4)             # the service has ended: no 5 s of waiting for nothing
+
     def test_status_changes_nothing(self):
         self.assertEqual(self.run_toggle("status"), ["systemctl --user is-active --quiet aux-mic-enhanced"])
+
+
+class Install(unittest.TestCase):
+    """install.sh and tools/check.sh in an empty home folder, with stand-ins for all that would touch the system."""
+    UUID = "aux-mic-enhance@local"
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="install-test-")
+        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+        self.bin = os.path.join(self.home, "stand-ins")
+        os.mkdir(self.bin)
+        mic = json.dumps([{"info": {"props": {"media.class": "Audio/Source", "node.name": "alsa_input.test"}}}])
+        for name, body in {
+                "systemctl": '[ "$2" = is-active ] && exit 3; exit 0', "gsettings": "[ $1 = get ] && echo '@as []'; exit 0",
+                "gnome-extensions": "exit 0", "gnome-shell": 'echo "GNOME Shell 50.1"', "wpctl": "exit 0", "nvidia-smi": "exit 1",
+                "pipewire": 'echo "Linked with libpipewire 1.6.2"', "pw-dump": f"echo '{mic}'",
+                "find": 'case "$*" in *spa-0.2*) echo /usr/lib/spa-0.2/aec/libspa-aec-webrtc.so ;; *) exec /usr/bin/find "$@" ;; esac',
+        }.items():
+            write_exe(os.path.join(self.bin, name), f"#!/bin/bash\n{body}\n")
+        for f in ("bin/whisper-cli", "models/ggml-small.bin"):
+            os.makedirs(os.path.dirname(os.path.join(self.home, "my whisper", f)), exist_ok=True)
+            write_exe(os.path.join(self.home, "my whisper", f), "#!/bin/sh\n")
+        os.mkdir(os.path.join(self.home, ".config"))
+        self.conf = os.path.join(self.home, ".config", "voice-type.conf")
+
+    def run_script(self, *cmd):
+        env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": self.home, "XDG_CURRENT_DESKTOP": "GNOME"}
+        r = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout + r.stderr
+
+    def install(self):
+        code, out = self.run_script(os.path.join(REPO, "install.sh"), "--mic", "alsa_input.test")
+        self.assertEqual(code, 0, out)
+        return out
+
+    def test_whisper_folder_of_the_settings_file(self):
+        for line in ('WHISPER_DIR="$HOME/my whisper"', "WHISPER_DIR = ~/my whisper", 'WHISPER_DIR="${HOME}/my whisper"'):
+            with open(self.conf, "w") as f:
+                f.write(f"VOICE_LANG=en\n{line}\n")
+            self.assertIn(f"Whisper found in {self.home}/my whisper", self.install(), line)
+            with open(self.conf) as f:
+                self.assertEqual(f.read(), f'VOICE_LANG=en\nWHISPER_DIR="{self.home}/my whisper"\n')
+
+    def test_check_sees_every_outdated_file_of_the_extension(self):
+        self.install()
+        ext = os.path.join(self.home, ".local/share/gnome-shell/extensions", self.UUID)
+        self.assertEqual(sorted(os.listdir(ext)), sorted(os.listdir(os.path.join(REPO, "gnome-extension", self.UUID))))
+        check = os.path.join(REPO, "tools", "check.sh")
+        self.assertNotIn("differs", self.run_script(check)[1])
+        for name in os.listdir(ext):
+            with open(os.path.join(ext, name), "a") as f:
+                f.write("\n")
+            out = self.run_script(check)[1]
+            self.assertIn(f"{name}  (run ./install.sh to update)", out)
+            self.assertIn("log out and back in once", out)
+            shutil.copy(os.path.join(REPO, "gnome-extension", self.UUID, name), ext)
+
+    @unittest.skipUnless(shutil.which("dpkg-deb"), "needs dpkg-deb")
+    def test_deb_package_has_everything(self):
+        repo = os.path.join(self.home, "repo")
+        shutil.copytree(REPO, repo, ignore=shutil.ignore_patterns(".git", "dist", "__pycache__"))
+        code, out = self.run_script(os.path.join(repo, "packaging", "build-deb.sh"))
+        self.assertEqual(code, 0, out)
+        files = self.run_script("dpkg-deb", "-c", os.path.join(repo, "dist", "Aux-Mic-Enhancer.deb"))[1]
+        for name in os.listdir(os.path.join(REPO, "gnome-extension", self.UUID)):
+            self.assertIn(f"/extensions/{self.UUID}/{name}\n", files)
+        self.assertIn("/usr/share/aux-mic-enhance/tools/check.sh", files)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,9 @@
 Listens on the enhanced mic, cuts the audio at your pauses, transcribes each phrase with
 whisper.cpp on the GPU (or, if you choose it, with Google's Gemini) and prints one line per event on stdout:
 
-    STATUS starting | STATUS listening | STATUS transcribing | STATUS timeout | STATUS stopped
+    STATUS starting | STATUS listening | STATUS timeout | STATUS stopped
+    STATUS spoken            a phrase has just ended (the text comes later, in the same order)
+    STATUS transcribing      the work on the next phrase begins
     PART [words]             the phrase so far, while it is still being spoken (Gemini Live only). It replaces
                              the PART before it; an empty one takes it away
     TEXT <phrase>            type this
@@ -20,6 +22,7 @@ whisper.cpp on the GPU (or, if you choose it, with Google's Gemini) and prints o
 
 The GNOME extension starts it on Page Up, types every TEXT line into the focused window and
 stops it (SIGTERM) on the next Page Up. Any phrase still being spoken is transcribed first.
+Saying "stop listening" stops it too.
 
 Run it in a terminal to test:  voice-type        (Ctrl+C to stop)
 
@@ -32,14 +35,15 @@ Settings come from environment variables or ~/.config/voice-type.conf (KEY=value
     VOICE_PAUSE_MS   pause that ends a phrase (default 700)
     VOICE_MIN_PEAK_DB    a phrase must get at least this loud, else it is noise (default -45)
     VOICE_MIN_SPEECH_MS  a phrase needs this much voiced sound (default 300)
-    VOICE_IDLE_STOP_S    stop by itself after this many seconds without typed text (default 60, 0 = never)
+    VOICE_IDLE_STOP_S    stop by itself after this many seconds without typed text, noise or not (default 60, 0 = never)
     VOICE_MIC_LINGER_S   keep the mic open this long after dictation, so the next Page Up is ready
                          at once, e.g. 45 (default 0 = close it straight away)
     VOICE_WORDS_FILE     your own words, one per line (default ~/.config/voice-type-words.txt)
     VOICE_FIXES_FILE     automatic corrections, "wrong = right" lines (default ~/.config/voice-type-fixes.txt)
     VOICE_BEAM       how many possible sentences Whisper compares, 1-8 (default 5; 1 = quick mode, the default without a GPU)
     VOICE_PROMPT     1 = give Whisper your words and the previous phrase as context (default 1)
-    VOICE_COMMANDS   1 = obey "new line", "new paragraph", "scratch that", "clear", "copy", "paste", "enter", "send", "done" (default 1)
+    VOICE_COMMANDS   1 = obey "new line", "new paragraph", "scratch that", "clear", "copy", "paste", "enter", "send", "done",
+                     "stop listening" (default 1)
     VOICE_NEED_VOICE 1 = sound without a voice in it (hiss, fan, clicks) is never sent to Whisper (default 1).
                      Set 0 if you dictate in a whisper
     VOICE_NEWLINE_KEY    key for "new line": shift-enter (default; never sends a chat message) or enter
@@ -52,6 +56,7 @@ Settings come from environment variables or ~/.config/voice-type.conf (KEY=value
 
 Which engine and language: ~/.config/voice-type-mode, one line, written by the popup of the GNOME extension
 (hold the voice typing key):   "whisper"  |  "gemini auto"  |  "gemini bn-IN"  (any language code Gemini knows)
+                               "whisper translate" = speak any language, get English (not with a turbo or .en model)
 More lines in that file are switches:  "live" = with Gemini, show the words while you speak (Gemini Transcribe Live)
                                        "keep-on" = never stop by itself (as VOICE_IDLE_STOP_S=0)
     VOICE_MODE       overrides that file, e.g. "gemini hi-IN"
@@ -60,6 +65,7 @@ More lines in that file are switches:  "live" = with Gemini, show the words whil
     VOICE_GEMINI_LIVE        1 = the "live" switch
     VOICE_GEMINI_LIVE_MODEL  default gemini-transcribe-live-1
 With Gemini every phrase is sent to Google over the internet. With Whisper nothing leaves this computer.
+If Google can't be reached or refuses, Whisper transcribes the phrase instead, and Google is asked again a minute later.
 "voice-type --save-key" reads a key from stdin, checks it with Google and saves it (readable only by you).
 
 Server: if WHISPER_DIR/bin/whisper-server exists it is started as the systemd user unit
@@ -90,7 +96,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _stop_signal)
     signal.signal(signal.SIGINT, _stop_signal)
 
-import array, base64, collections, glob, json, math, os, re, queue, select, shutil, socket, ssl, struct, subprocess, sys  # noqa: E402,E401
+import array, base64, collections, glob, http.client, json, math, os, re, queue, select, shutil, socket, ssl, struct, subprocess, sys  # noqa: E402,E401
 import tempfile, time, uuid, wave  # noqa: E402,E401
 import urllib.error, urllib.parse, urllib.request  # noqa: E402,E401
 
@@ -110,11 +116,12 @@ GEMINI_LIVE_URL = ("wss://generativelanguage.googleapis.com/ws/"
 
 
 def read_lines(path):
-    """The lines of a small file, [] if there is none."""
+    """The lines of a small file, [] if there is none. An odd character (file saved by another editor) spoils
+    only the word it is in, never the whole file."""
     try:
-        with open(os.path.expanduser(path), encoding="utf-8") as f:
+        with open(os.path.expanduser(path), encoding="utf-8-sig", errors="replace") as f:
             return [line.strip() for line in f]
-    except (OSError, UnicodeDecodeError):
+    except OSError:
         return []
 
 
@@ -124,14 +131,10 @@ def read_line(path):
 
 def load_settings():
     s = {}
-    path = os.path.expanduser(CONF)
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    s[k.strip()] = os.path.expandvars(os.path.expanduser(v.strip().strip('"').strip("'")))
+    for line in read_lines(CONF):
+        if not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            s[k.strip()] = os.path.expandvars(os.path.expanduser(v.strip().strip('"').strip("'")))
     s.update({k: v for k, v in os.environ.items() if k.startswith(("WHISPER_", "VOICE_"))})
     s.setdefault("WHISPER_DIR", os.path.expanduser("~/whisper"))
     s.setdefault("WHISPER_DEVICE", "0")
@@ -155,6 +158,7 @@ def load_settings():
     s.setdefault("VOICE_GEMINI_LIVE_MODEL", "gemini-transcribe-live-1")
     s.setdefault("VOICE_GEMINI_LIVE_URL", GEMINI_LIVE_URL)
     s.setdefault("VOICE_GEMINI_LIVE", "0")
+    s.setdefault("VOICE_GEMINI_LIVE_WAIT_S", "6")        # (changed only by the tests)
     chosen = read_lines(MODE_FILE)                       # what was chosen in the popup
     if "VOICE_MODE" not in os.environ:
         s["VOICE_MODE"] = (chosen or [""])[0] or s.get("VOICE_MODE", "")
@@ -162,10 +166,39 @@ def load_settings():
         s["VOICE_GEMINI_LIVE"] = "1"
     if "VOICE_IDLE_STOP_S" not in os.environ and "keep-on" in chosen[1:]:
         s["VOICE_IDLE_STOP_S"] = "0"
+    models = whisper_models(s["WHISPER_DIR"])
     if not s.get("WHISPER_MODEL"):
-        models = sorted(glob.glob(os.path.join(s["WHISPER_DIR"], "models", "ggml-*.bin")))
         s["WHISPER_MODEL"] = models[0] if models else ""
+    if translating(s) and not can_translate(s["WHISPER_MODEL"]):
+        s["WHISPER_MODEL"] = max(filter(can_translate, models), key=os.path.getsize, default=s["WHISPER_MODEL"])
     return s
+
+
+def whisper_models(folder):
+    """Its model files (without "silero", a helper of whisper.cpp that only finds voices)."""
+    return [m for m in sorted(glob.glob(os.path.join(folder, "models", "ggml-*.bin"))) if "silero" not in os.path.basename(m)]
+
+
+def translating(cfg):
+    """Chosen in the popup: speak any language, get English."""
+    return cfg.get("VOICE_MODE", "").split() == ["whisper", "translate"]
+
+
+def can_translate(model):
+    """The "turbo", "distil" and English-only models of Whisper only write down what they hear."""
+    return not re.search(r"turbo|distil|\.en\b", os.path.basename(model).lower())
+
+
+WHISPER_LANGUAGES = set("""en zh de es ru ko fr ja pt tr pl ca nl ar sv it id hi fi vi he uk el ms cs ro da hu ta no th ur hr bg
+    lt la mi ml cy sk te fa lv bn sr az sl kn et mk br eu is hy ne mn bs kk sq sw gl mr pa si km sn yo so af oc ka be tg sd gu am
+    yi lo uz fo ht ps tk nn mt sa lb my bo tl mg as tt haw ln ha ba jw su yue""".split())
+
+
+def whisper_language(code):
+    """A language of Gemini for Whisper: "bn-IN" -> "bn". One that Whisper doesn't know it has to find out by itself."""
+    code = code.split("-")[0].lower()
+    code = {"fil": "tl", "nb": "no", "cmn": "zh", "jv": "jw"}.get(code, code)
+    return code if code in WHISPER_LANGUAGES else "auto"
 
 
 def default_beam(cfg):
@@ -336,15 +369,11 @@ WORDS_MAX, PREVIOUS_MAX = 400, 200                      # characters; Whisper re
 def list_words(path, max_chars, max_words=1000):
     """One word or name per line; '#' starts a comment."""
     words, size = [], 0
-    try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                w = " ".join(line.split("#", 1)[0].split())
-                if w and w not in words and size + len(w) + 2 <= max_chars and len(words) < max_words:
-                    words.append(w)
-                    size += len(w) + 2
-    except (OSError, UnicodeDecodeError):
-        pass
+    for line in read_lines(path):
+        w = " ".join(line.split("#", 1)[0].split())
+        if w and w not in words and size + len(w) + 2 <= max_chars and len(words) < max_words:
+            words.append(w)
+            size += len(w) + 2
     return words
 
 
@@ -378,15 +407,11 @@ def fix_key(text):
 def load_fixes(path):
     """{what Whisper types: what you want} from "wrong = right" lines. A '#' at the start or after a space is a comment."""
     fixes = {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                wrong, _, right = re.sub(r"(^|\s)#.*", "", line.rstrip("\n")).partition("=")
-                wrong, right = fix_key(wrong), " ".join(right.split())
-                if right and re.search(r"\w", wrong):
-                    fixes[wrong] = right
-    except (OSError, UnicodeDecodeError):
-        pass
+    for line in read_lines(path):
+        wrong, _, right = re.sub(r"(^|\s)#.*", "", line).partition("=")
+        wrong, right = fix_key(wrong), " ".join(right.split())
+        if right and re.search(r"\w", wrong):
+            fixes[wrong] = right
     return fixes
 
 
@@ -410,6 +435,7 @@ COMMANDS = {
     "enter": "submit", "send": "submit", "done": "submit",     # the real Enter key: sends the chat message, runs the command line
     "copy": "copy", "copy that": "copy", "copy it": "copy", "copy this": "copy",          # the selected text
     "paste": "paste", "paste that": "paste", "paste it": "paste", "paste here": "paste",   # what was copied last
+    "stop listening": "stop", "stop dictation": "stop", "stop voice typing": "stop", "stop typing": "stop",   # like the key
 }
 
 
@@ -459,9 +485,21 @@ PLAIN = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "–": "-
                        "…": "...", " ": " "})
 
 
+# "[BLANK_AUDIO]", "(upbeat music)" say what was heard, not what was said. Other brackets are text: "print(x)", "(fifty)"
+SOUND = re.compile(r"blank|audio|music|silen(ce|t)|noises?|sounds?|applau\w+|laugh\w*|chuckl\w+|cough\w*|sigh\w*|gasp\w*|breath\w*"
+                   r"|(in|ex)hal\w+|sniff\w*|sneez\w+|groan\w*|crying|cheer\w*|clap\w*|beep\w*|click\w*|static|typing|humming|singing"
+                   r"|whistl\w+|whisper\w*|throat|speaking|foreign|inaudible|indistinct|unintelligible")
+
+
+def is_sound(words):
+    return len(words) <= 4 and any(SOUND.fullmatch(w) for w in words)
+
+
 def clean_text(out):
-    text = " ".join(out.split()).strip()
-    text = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", text).strip()     # [BLANK_AUDIO], (music) ...
+    text = re.sub(r"(?<!\w)(?:\[([^\]]*)\]|\(([^)]*)\))",         # (a bracket right after a letter or digit is code)
+                  lambda m: "" if is_sound(normalise((m[1] or m[2] or "").replace("_", " "))) else m[0], " ".join(out.split()))
+    if not re.search(r"\w", text):                               # only punctuation is left
+        return ""
     return " ".join(text.translate(PLAIN).split())               # only characters every keyboard layout has
 
 
@@ -491,7 +529,11 @@ def systemctl(*args):
 
 
 class WhisperError(Exception):
-    pass
+    """A sentence for the user. rest = for how many seconds it is no use to ask again (0: the next phrase may work)."""
+
+    def __init__(self, message, rest=0):
+        super().__init__(message)
+        self.rest = rest
 
 
 def gpu_names(text):
@@ -501,6 +543,7 @@ def gpu_names(text):
 
 # ---- Gemini (Google), the second engine --------------------------------------------------------
 HOLD_HINT = "hold the voice typing key"
+KEY_REFUSED = 24 * 3600                                  # a new key means a new start of this program
 
 
 def gemini_language(mode):
@@ -529,30 +572,37 @@ class Gemini:
                 if e.code >= 500 and attempt == 1:
                     time.sleep(0.5)
                     continue
-                raise WhisperError(self.explain(e.code, e.read().decode("utf-8", "replace"))) from None
-            except (OSError, ValueError) as e:            # no network, timeout, broken answer
+                try:
+                    body = e.read().decode("utf-8", "replace")
+                except (OSError, http.client.HTTPException):
+                    body = ""
+                raise self.explain(e.code, body) from None
+            except (OSError, ValueError, http.client.HTTPException) as e:      # no network, timeout, broken answer
                 debug(f"Gemini: {type(e).__name__}")
-                if attempt == 1 and not isinstance(e, TimeoutError):
+                late = isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError)
+                if attempt == 1 and not late:
                     time.sleep(0.5)
                     continue
                 raise WhisperError("Can't reach Google. Check the internet connection, or "
-                                   f"{HOLD_HINT} and choose Whisper, which works offline") from None
+                                   f"{HOLD_HINT} and choose Whisper, which works offline", rest=60) from None
 
     @staticmethod
     def explain(code, body):
         if code in (401, 403) or "API_KEY_INVALID" in body or "API key" in body:
-            return f"Google does not accept the Gemini API key. To paste another one, {HOLD_HINT}"
+            return WhisperError(f"Google does not accept the Gemini API key. To paste another one, {HOLD_HINT}", rest=KEY_REFUSED)
         if code == 429:
-            return f"The limit of your Gemini API key is reached. Wait a while, or {HOLD_HINT} to change the key or choose Whisper"
+            return WhisperError(f"The limit of your Gemini API key is reached. Wait a while, or {HOLD_HINT} to change the key "
+                                "or choose Whisper", rest=60)
         if code >= 500:
-            return "Gemini is not available at the moment. Try again in a minute"
+            return WhisperError("Gemini is not available at the moment. Try again in a minute", rest=60)
         try:
             detail = json.loads(body)["error"]["message"]
         except (ValueError, KeyError, TypeError):
             detail = ""
-        return f"Gemini could not transcribe this (error {code}). {' '.join(str(detail).split())[:160]}".strip()
+        return WhisperError(f"Gemini could not transcribe this (error {code}). {' '.join(str(detail).split())[:160]}".strip())
 
-    def transcribe(self, path):
+    def transcribe(self, path, patience=None):
+        """patience: give up after this many seconds (and the time to send the sound over a slow line)."""
         with open(path, "rb") as f:
             audio = base64.b64encode(f.read()).decode()
         options = {"language_codes": [] if self.language == "auto" else [self.language]}
@@ -561,7 +611,8 @@ class Gemini:
         answer = self.request("/interactions", {
             "model": self.model, "store": False,         # don't keep this request in the Gemini account
             "input": [{"type": "audio", "data": audio, "mime_type": "audio/wav"}],
-            "generation_config": {"transcription_config": options}})
+            "generation_config": {"transcription_config": options}},
+            timeout=patience + len(audio) / 100_000 if patience else 30)
         return " ".join(c["text"] for step in answer.get("steps") or [] if step.get("type") == "model_output"
                         for c in step.get("content") or [] if c.get("text"))
 
@@ -570,7 +621,7 @@ class Gemini:
 class WebSocket:
     """Just enough of a WebSocket client for JSON messages (standard library only)."""
 
-    def __init__(self, url, headers, timeout=10):
+    def __init__(self, url, headers, timeout=5):
         u = urllib.parse.urlsplit(url)
         secure = u.scheme == "wss"
         self.sock = socket.create_connection((u.hostname, u.port or (443 if secure else 80)), timeout)
@@ -650,15 +701,28 @@ class Live:
     Every phrase has a connection of its own: Google sends a final text only for the first phrase of a connection
     (seen 2026-12-17, with its own and with our phrase ends). The next one is opened in advance, so nobody waits."""
     MAX_AGE = 8 * 60                                     # Google ends a connection after 10 minutes
+    LONGEST = 60                                         # seconds in one phrase, if there is no pause at all
 
     def __init__(self, cfg, gemini, on_words, need_voice=True):
         self.url, self.model, self.gemini = cfg["VOICE_GEMINI_LIVE_URL"], cfg["VOICE_GEMINI_LIVE_MODEL"], gemini
         self.on_words, self.need_voice = on_words, need_voice
         self.out = queue.Queue()
         self.spare, self.born = None, 0                  # the open connection for the next phrase
-        self.turn, self.sent, self.look_at = None, 0, 0
+        self.turn, self.back = None, 0.0                 # back: not used before this time
+        self._forget_phrase()
         threading.Thread(target=self._sender, daemon=True).start()
         self.out.put(("connect", None))
+
+    def rest(self, seconds=60):
+        """It does not work at the moment: for a while the recordings are sent instead, so that nobody waits for it."""
+        self.back = max(self.back, time.monotonic() + seconds)
+
+    def resting(self):
+        return time.monotonic() < self.back
+
+    def _forget_phrase(self):
+        self.sent = 0                                    # how much of the phrase was passed on
+        self.look_at = self.looked = self.voice_ms = 0   # when to look for a voice again, up to where, and what was found
 
     # -- called from the microphone loop, once per 30 ms
     def follow(self, seg):
@@ -667,15 +731,18 @@ class Live:
         if not frames:
             if self.turn:                                # it was too short or too quiet to be a phrase
                 self._end().shown and self.on_words("")
-            self.sent = self.look_at = 0
+            self._forget_phrase()
             return
         if not self.turn:
             # The same rules as for a whole phrase: noise and clicks are never sent
-            if seg.speech_frames < seg.min_speech or max(seg.levels) < seg.min_peak or len(frames) < self.look_at:
+            if self.resting() or len(frames) < self.look_at or seg.speech_frames < seg.min_speech or max(seg.levels) < seg.min_peak:
                 return
-            if self.need_voice and voice_evidence(b"".join(frames), ANY_VOICE_MS)[0] < ANY_VOICE_MS:
-                self.look_at = len(frames) + 10
-                return
+            if self.need_voice:
+                # only what is new since the last look (and the 60 ms before it, so that no place is missed)
+                self.voice_ms += voice_evidence(b"".join(frames[max(0, self.looked - 2):]), ANY_VOICE_MS)[0]
+                self.looked, self.look_at = len(frames), len(frames) + 10
+                if self.voice_ms < ANY_VOICE_MS:
+                    return
             self.turn, self.sent = Turn(), 0
             self.out.put(("start", self.turn))
         if len(frames) - self.sent >= 3:
@@ -686,7 +753,8 @@ class Live:
         self.sent = len(frames)
 
     def _end(self):
-        turn, self.turn, self.sent, self.look_at = self.turn, None, 0, 0
+        turn, self.turn = self.turn, None
+        self._forget_phrase()
         self.out.put(("end", turn))
         return turn
 
@@ -756,7 +824,7 @@ class Live:
                                "realtimeInputConfig": {"automaticActivityDetection": {"disabled": True}}}})
             if "setupComplete" not in ws.receive():
                 raise OSError("unexpected answer")
-            ws.sock.settimeout(60)                       # a phrase is at most 25 s long
+            ws.sock.settimeout(90)                       # a phrase is at most LONGEST s long
         except BaseException:
             ws.close()
             raise
@@ -783,7 +851,7 @@ class Live:
                 if final:
                     turn.text = f"{turn.text} {final}".strip()
                 if content.get("generationComplete"):
-                    turn.ok = True
+                    turn.ok = bool(turn.text) or not turn.shown      # words were shown, but the text never came: not ok
                     break
                 if (message.get("voiceActivity") or {}).get("type") == "ACTIVITY_END":
                     turn.ok = bool(turn.text)            # the phrase is over for Google, with or without a text
@@ -822,7 +890,8 @@ class Transcriber(threading.Thread):
         super().__init__(daemon=True)
         self.cfg, self.jobs = cfg, queue.Queue()
         self.typed = 0          # phrases actually typed (fake "Thank you." etc. don't count)
-        self.busy = False
+        self.queued = self.handled = 0                   # phrases handed over / finished with, typed or not
+        self.over = False                                # "stop listening" was said
         self.tmp = None
         wdir = cfg["WHISPER_DIR"]
         self.cli = os.path.join(wdir, "bin", "whisper-cli")
@@ -833,8 +902,13 @@ class Transcriber(threading.Thread):
         self.port = int(number(cfg, "VOICE_SERVER_PORT", 8178))
         self.base = f"http://127.0.0.1:{self.port}"
         self.gemini = Gemini(cfg) if gemini_language(cfg.get("VOICE_MODE", "")) else None
+        self.google_back, self.google_rest = 0.0, 0      # after a failure: not asked before this time, and for how long
         self.live = None                                 # started in begin()
-        self.use_server = not self.gemini and cfg["VOICE_SERVER"] == "1" and os.access(self.server_bin, os.X_OK)
+        self.live_wait = number(cfg, "VOICE_GEMINI_LIVE_WAIT_S", 6)
+        self.translate = translating(cfg)
+        self.language = whisper_language(self.gemini.language) if self.gemini else "auto" if self.translate else cfg["VOICE_LANG"]
+        self.whisper_on = False                          # with Gemini, Whisper is started only when it is needed
+        self.use_server = cfg["VOICE_SERVER"] == "1" and os.access(self.server_bin, os.X_OK)
         self.server_ready = threading.Event()
         self.launch = threading.Lock()                   # start of the server vs. the idle timer at the end
         self.finished = False
@@ -855,7 +929,13 @@ class Transcriber(threading.Thread):
         if self.gemini:
             if self.cfg["VOICE_GEMINI_LIVE"] == "1":
                 self.live = Live(self.cfg, self.gemini, self.show_words, self.need_voice)
+        else:
+            self.start_whisper()
+
+    def start_whisper(self):
+        if self.whisper_on:
             return
+        self.whisper_on = True
         if self.use_server:
             threading.Thread(target=self.start_server, daemon=True).start()
         # A wrong GPU number does not fail: whisper.cpp quietly uses the CPU, 10x slower. Say so.
@@ -987,22 +1067,52 @@ class Transcriber(threading.Thread):
         debug(f"whisper-server ready after {time.time() - t0:.1f} s")
         self.server_ready.set()
 
-    def transcribe(self, path, prompt="", turn=None):
-        """(text, Whisper's confidence in the first word or None). Raises WhisperError."""
+    def ask_google(self, path, turn=None):
+        """The text, or None if Google is not to be asked at the moment. Raises WhisperError."""
         if turn:
-            if not turn.done.wait(6):
+            if not turn.done.wait(0 if self.live.resting() else self.live_wait):      # one failure is waited for, not each
                 debug("Gemini Live did not answer in time")
                 self.live.give_up(turn)
+                self.live.rest()
             if turn.ok:
-                return turn.text, None
+                return turn.text
             debug("sending the recording of this phrase instead")
+        if time.monotonic() < self.google_back:
+            return None
+        text = self.gemini.transcribe(path, patience=None if self.whisper_missing() else 10)
+        self.google_rest = 0
+        return text
+
+    def transcribe(self, path, prompt="", turn=None):
+        """(text, Whisper's confidence in the first word or None, was it Whisper?). Raises WhisperError."""
         if self.gemini:
-            return self.gemini.transcribe(path), None
+            try:
+                text = self.ask_google(path, turn)
+                if text is not None:
+                    return text, None, False
+            except WhisperError as e:
+                if self.whisper_missing():
+                    raise
+                # No phrase is lost: Whisper on this computer takes over, and Google is asked again after a while
+                if e.rest:
+                    self.google_rest = max(e.rest, min(600, self.google_rest * 2))
+                    self.google_back = time.monotonic() + self.google_rest
+                    if self.live:
+                        self.live.rest(self.google_rest)
+                problem, _, hint = str(e).partition(". ")
+                self.error(f"{problem}: Whisper on this computer takes over" + (f". {hint}" if e.rest == KEY_REFUSED else ""))
+            self.start_whisper()
+        return (*self.ask_whisper(path, prompt), True)
+
+    def ask_whisper(self, path, prompt=""):
+        """(text, its confidence in the first word or None). Raises WhisperError."""
         if self.use_server:
             self.server_ready.wait(130)
         if self.use_server:
             fields = {"response_format": "verbose_json", "no_language_probabilities": "true",
-                      "temperature": "0.0", "language": self.cfg["VOICE_LANG"], "beam_size": str(self.beam)}
+                      "temperature": "0.0", "language": self.language, "beam_size": str(self.beam)}
+            if self.translate:
+                fields["translate"] = "true"
             if prompt:
                 fields.update(prompt=prompt, max_context="-1")    # the server runs with -mc 0, which ignores a prompt
             try:
@@ -1018,7 +1128,7 @@ class Transcriber(threading.Thread):
                     return self.read_server(post_wav(self.base + "/inference", path, fields))
             except Exception as e:                       # noqa: BLE001
                 debug(f"server request failed ({e}); using whisper-cli")
-        cmd = [self.cli, "-m", self.cfg["WHISPER_MODEL"], *self.dev_args, "-l", self.cfg["VOICE_LANG"],
+        cmd = [self.cli, "-m", self.cfg["WHISPER_MODEL"], *self.dev_args, "-l", self.language, *(["-tr"] if self.translate else []),
                "-bs", str(self.beam), "-nt", "-np", "-sns", *(["--prompt", prompt] if prompt else ["-mc", "0"]), path]
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, env=self.env, timeout=120)
@@ -1051,7 +1161,7 @@ class Transcriber(threading.Thread):
     def schedule_idle_stop(self):
         with self.launch:
             self.finished = True
-            if not self.use_server:
+            if not self.use_server or not self.whisper_on:
                 return
             minutes = int(number(self.cfg, "VOICE_SERVER_IDLE_MIN", 10))
             if minutes <= 0:
@@ -1062,28 +1172,47 @@ class Transcriber(threading.Thread):
                             f"--on-active={minutes}m", "systemctl", "--user", "stop", SERVER_UNIT + ".service"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def check(self):
-        if self.gemini:
-            return None if self.gemini.key else f"No Gemini API key yet. To paste yours, {HOLD_HINT}"
+    def whisper_missing(self):
+        """Why Whisper can't be used on this computer, or None."""
         if not os.access(self.cli, os.X_OK):
             return f"whisper-cli not found at {self.cli} (set WHISPER_DIR in {CONF})"
         if not os.path.exists(self.cfg["WHISPER_MODEL"]):
             return f"no Whisper model found in {self.cfg['WHISPER_DIR']}/models (set WHISPER_MODEL)"
         return None
 
+    def check(self):
+        """What is missing for the chosen engine, or None."""
+        if self.gemini:
+            return None if self.gemini.key else f"No Gemini API key yet. To paste yours, {HOLD_HINT}"
+        if self.translate and not can_translate(self.cfg["WHISPER_MODEL"]):
+            return (f"{os.path.basename(self.cfg['WHISPER_MODEL'])} can't translate. Put a model that can into "
+                    f"{self.cfg['WHISPER_DIR']}/models: ggml-small.bin, ggml-medium.bin or ggml-large-v3-q5_0.bin (no turbo or .en one)")
+        return self.whisper_missing()
+
+    def put(self, pcm, seconds):
+        """A phrase has ended. The line tells the extension at once, so that it knows in which window it was said."""
+        if self.over:
+            return
+        say("STATUS", "spoken")
+        self.queued += 1
+        self.jobs.put((pcm, seconds, self.live and self.live.phrase_done(pcm)))
+
+    def idle(self):
+        return self.queued == self.handled
+
     def hear(self, path, pcm, turn=None):
-        """Transcribe one phrase and decide: ('text', str) | ('line' | 'paragraph' | 'undo' | 'submit' | 'copy' | 'paste' | 'clear N', None) | None."""
+        """Transcribe one phrase and decide: ('text', str) | (one of the COMMANDS or 'clear N', None) | None."""
         if self.need_voice and voice_evidence(pcm, ANY_VOICE_MS)[0] < ANY_VOICE_MS:
             debug("no voice in this sound (hiss, fan, clicks...) -> dropped")
             return None
         previous = self.history[-1] if self.history else ""
-        prompt = build_prompt(self.words, previous) if self.prompting and not self.gemini else ""
-        out, word_p = self.transcribe(path, prompt, turn)
+        prompt = build_prompt(self.words, previous) if self.prompting else ""
+        out, word_p, by_whisper = self.transcribe(path, prompt, turn)
         text = clean_text(out)
-        if prompt and text and echoes_prompt(text, prompt):
+        if by_whisper and prompt and text and echoes_prompt(text, prompt):
             # it may only be repeating the hint: ask again without one and believe that answer
             debug(f"{text!r} is part of the hint: asking again without it")
-            out, word_p = self.transcribe(path, "")
+            out, word_p = self.ask_whisper(path)
             text = clean_text(out)
         if not text:
             return None
@@ -1114,8 +1243,10 @@ class Transcriber(threading.Thread):
             job = self.jobs.get()
             if job is None:
                 return
-            pcm, seconds, turn = (*job, None)[:3]
-            self.busy = True
+            if self.over:                                # said after "stop listening"
+                self.handled += 1
+                continue
+            pcm, seconds, turn = job
             n += 1
             path = os.path.join(self.tmp, f"p{n}.wav")
             try:
@@ -1125,12 +1256,15 @@ class Transcriber(threading.Thread):
                 result = self.hear(path, pcm, turn)
                 if turn and turn.shown and not (result and result[0] == "text"):
                     say("PART")                          # a command or nothing: take the shown words away
-                debug(f"{seconds:.1f}s phrase done in {time.time() - t0:.2f} s ({'gemini live' if turn and turn.ok else 'gemini' if self.gemini else 'server' if self.use_server else 'cli'})")
+                debug(f"{seconds:.1f}s phrase done in {time.time() - t0:.2f} s")
                 if result:
                     kind, text = result
                     if kind == "text":
                         say("TEXT", text)
                         self.history.append(text)
+                    elif kind == "stop":                 # "stop listening": like the key, and nothing said after it counts
+                        self.over = True
+                        _stop_signal()
                     elif kind == "submit":
                         say("SUBMIT")
                         self.history.clear()             # sent: nothing left to scratch or to continue from
@@ -1167,7 +1301,7 @@ class Transcriber(threading.Thread):
             except Exception as e:                       # noqa: BLE001
                 self.error(f"voice typing problem: {e}")
             finally:
-                self.busy = False                        # also after an error, or the auto-stop would never fire
+                self.handled += 1                        # also after an error, or the auto-stop would never fire
                 try:
                     os.remove(path)
                 except OSError:
@@ -1188,15 +1322,19 @@ class Transcriber(threading.Thread):
 
 class Segmenter:
     """Cuts the stream of 30 ms frames into phrases at the pauses. feed() returns events:
-    ('ready',) once the mic is open and any switch-on pop is over, ('phrase', pcm, seconds) per phrase."""
+    ('ready',) once the mic is open and any switch-on pop is over, ('phrase', pcm, seconds) per phrase.
+    Every frame is in one phrase at most, and nothing between two phrases is lost."""
+    RELAX = int(15 * 1000 / 30)                          # after 15 s without a pause a shorter one will do
+    SHORTEST_PAUSE = 4                                   # 120 ms: the gap between two words, not one inside a word
 
-    def __init__(self, pause_ms=700, min_speech_ms=300, min_peak_db=-45.0):
+    def __init__(self, pause_ms=700, min_speech_ms=300, min_peak_db=-45.0, max_s=25, split=True):
         self.pause_frames = max(5, int(pause_ms) // 30)
         self.min_speech = int(min_speech_ms) // 30
         self.min_peak = float(min_peak_db)               # loudest 30 ms of a real phrase must reach this
-        self.preroll, self.max_frames = 10, int(25 * 1000 / 30)   # 300 ms kept before speech; 25 s max phrase
+        self.preroll, self.max_frames = 10, int(max_s * 1000 / 30)   # 300 ms kept before speech; 25 s max phrase
+        self.split = split                               # may the end of a too long phrase become the start of the next?
         self.floor = None                                # running noise floor (dB)
-        self.history = collections.deque(maxlen=self.preroll)
+        self.history = collections.deque(maxlen=self.preroll)    # the last frames that are in no phrase
         self.phrase, self.levels, self.speech_frames, self.silent_run = [], [], 0, 0
         # Switch-on pop: many jacks give a loud thump when the mic opens. If the stream starts loud,
         # ignore audio until it has been quiet for 300 ms (at most 3 s), so the pop is never transcribed.
@@ -1206,6 +1344,12 @@ class Segmenter:
     def _ready(self):
         self.ready = True
         return ("ready",)
+
+    def _pause_needed(self):
+        """How many quiet frames end this phrase. A phrase can only be so long (Whisper hears 30 s at a time): the closer
+        it gets to that, the shorter the pause may be, so that it is cut between two words, not in the middle of one."""
+        left = (self.max_frames - len(self.phrase)) / (self.max_frames - self.RELAX)
+        return self.pause_frames if left >= 1 else max(min(self.SHORTEST_PAUSE, self.pause_frames), int(self.pause_frames * left))
 
     def feed(self, frame):
         events = []
@@ -1239,12 +1383,32 @@ class Segmenter:
                 self.silent_run = 0
             else:
                 self.silent_run += 1
-            if self.silent_run >= self.pause_frames or len(self.phrase) >= self.max_frames:
+            if self.silent_run >= self._pause_needed():
                 events += self.flush()
+            elif len(self.phrase) >= self.max_frames:
+                events += self._cut() if self.split else self.flush()
         elif loud:
             self.phrase = list(self.history) + [frame]
             self.speech_frames, self.silent_run, self.levels = 1, 0, [level]
-        self.history.append(frame)
+            self.history.clear()
+        else:
+            self.history.append(frame)
+        return events
+
+    def _cut(self):
+        """As long as a phrase can be, and still no pause: end it at the quietest 120 ms of the last 6 s, most likely
+        the gap between two words. The sound after that is the start of the next phrase."""
+        n = len(self.levels)
+        i = 2 + min(range(max(0, n - 200), n - 4), key=lambda k: sum(self.levels[k:k + 4]))
+        at = len(self.phrase) - n + i                    # (the 300 ms before the first loud frame have no level)
+        rest, levels = self.phrase[at:], self.levels[i:]
+        loud = [level > max(self.floor + 15, -50.0) for level in levels]
+        self.phrase, self.levels = self.phrase[:at], self.levels[:i]
+        self.speech_frames -= sum(loud)
+        events = self.flush()
+        self.history.clear()
+        self.phrase, self.levels, self.speech_frames = rest, levels, sum(loud)
+        self.silent_run = next((k for k, x in enumerate(reversed(loud)) if x), len(loud))
         return events
 
     def flush(self):
@@ -1259,6 +1423,8 @@ class Segmenter:
                   f"-> {'whisper' if keep else 'ignored'}")
             if keep:
                 events.append(("phrase", b"".join(self.phrase), len(self.phrase) * 0.03))
+            else:
+                self.history.extend(self.phrase)         # a click: the start of the next phrase may be in it
         self.phrase, self.speech_frames, self.silent_run, self.levels = [], 0, 0, []
         return events
 
@@ -1377,6 +1543,28 @@ def recorder_command(source):
             "-ar", str(RATE), "-ac", "1", "-f", "s16le", "-"]
 
 
+class IdleClock:
+    """Stops dictation when no text was typed for `limit` frames. Noise does not count, however long it lasts."""
+    LONGEST_WAIT = int(50 * 1000 / 30)                   # for a sentence that is being spoken when the time is up
+
+    def __init__(self, tr, seg, limit):
+        self.tr, self.seg, self.limit = tr, seg, limit
+        self.typed, self.since = 0, 0                    # frame number when text was last typed
+
+    def is_up(self):
+        tr, seg = self.tr, self.seg
+        if tr.typed != self.typed:
+            self.typed, self.since = tr.typed, seg.frame_no
+        over = seg.frame_no - self.since - self.limit
+        if not self.limit or not seg.ready or over < 0 or not tr.idle():     # (a phrase on its way may become text)
+            return False
+        if not seg.phrase or over > self.LONGEST_WAIT:
+            return True
+        # something is being recorded: wait for its end, but only if it can be speech
+        return len(seg.phrase) >= 20 and tr.need_voice and over % 10 == 0 \
+            and voice_evidence(b"".join(seg.phrase[-100:]), ANY_VOICE_MS)[0] < ANY_VOICE_MS
+
+
 def main():
     say("STATUS", "starting")                            # the stop signal is understood from here on
     cfg = load_settings()
@@ -1389,13 +1577,25 @@ def main():
     t_start = time.time()
     say("STATUS", "transcribing")                        # orange icon = getting ready, don't speak yet
     tr.begin()
+    seg = Segmenter(number(cfg, "VOICE_PAUSE_MS", 700), number(cfg, "VOICE_MIN_SPEECH_MS", 300),
+                    number(cfg, "VOICE_MIN_PEAK_DB", -45), *((Live.LONGEST, False) if tr.live else ()))
+    # Auto-stop: no text for VOICE_IDLE_STOP_S seconds (default 60, 0 = never) ends dictation.
+    idle_limit = int(number(cfg, "VOICE_IDLE_STOP_S", 60) * 1000 / 30)
+    clock = IdleClock(tr, seg, idle_limit)
 
     # Everything from here on is undone at the end, however early the stop comes.
     owns_mic = False            # the enhanced mic is on because of voice typing
     mic_was_used = False        # ... and it got as far as listening
     timed_out = False
     rec = None
-    idle_limit = int(number(cfg, "VOICE_IDLE_STOP_S", 60) * 1000 / 30)
+
+    def stop_recording():
+        # The last moment of sound is still on its way from the microphone: don't cut off the end of a word
+        if seg.phrase and seg.silent_run < 5:
+            threading.Timer(0.3, rec.terminate).start()
+        else:
+            rec.terminate()
+
     try:
         # make sure the enhanced mic is running; switch it back off afterwards if we started it
         source = cfg["VOICE_SOURCE"]
@@ -1411,16 +1611,19 @@ def main():
             else:
                 source = None                            # use the default mic
 
+        rec_log = os.path.join(tr.tmp, "recorder.log")
         if not STOPPING.is_set():
-            rec = subprocess.Popen(recorder_command(source), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            ON_STOP.append(rec.terminate)
+            try:
+                with open(rec_log, "wb") as log:
+                    rec = subprocess.Popen(recorder_command(source), stdout=subprocess.PIPE, stderr=log)
+            except OSError as e:
+                say("ERROR", f"Can't listen: {e.filename} could not be started ({e.strerror}). "
+                             "pw-record is in the package pipewire-bin")
+        if rec:
+            ON_STOP.append(stop_recording)
             if STOPPING.is_set():                        # the stop came in just before we were listening for it
                 rec.terminate()
 
-        seg = Segmenter(number(cfg, "VOICE_PAUSE_MS", 700), number(cfg, "VOICE_MIN_SPEECH_MS", 300),
-                        number(cfg, "VOICE_MIN_PEAK_DB", -45))
-        # Auto-stop: no real speech for VOICE_IDLE_STOP_S seconds (default 60, 0 = never) ends dictation.
-        last_voice, seen_typed = 0, 0                    # frame number when text was last typed
         buf, first = b"", True
         while rec:
             chunk = rec.stdout.read(BYTES_PER_FRAME)
@@ -1440,28 +1643,29 @@ def main():
                             say("STATUS", "listening")
                         debug(f"ready to listen after {time.time() - t_start:.1f} s")
                     else:
-                        tr.jobs.put((*event[1:], tr.live and tr.live.phrase_done(event[1])))
+                        tr.put(*event[1:])
                 if tr.live and seg.ready:
                     tr.live.follow(seg)
-                if tr.typed != seen_typed or tr.busy or not tr.jobs.empty():
-                    seen_typed = tr.typed                # words were typed (or are on the way): reset
-                    last_voice = seg.frame_no
-                if idle_limit and seg.ready and not seg.phrase and not timed_out \
-                        and seg.frame_no - last_voice >= idle_limit:
+                if not timed_out and clock.is_up():
                     timed_out = True
-                    debug(f"no speech for {idle_limit * 0.03:.0f} s: stopping")
+                    debug(f"no text for {idle_limit * 0.03:.0f} s: stopping")
                     rec.terminate()                      # ends the read loop like Page Up does
         if rec:
             rec.wait()
             for event in seg.flush():                    # the phrase you were saying when you stopped
-                tr.jobs.put((*event[1:], tr.live and tr.live.phrase_done(event[1])))
+                tr.put(*event[1:])
+            if not STOPPING.is_set() and not timed_out and not os.environ.get("VOICE_INPUT_FILE"):
+                why = ([line for line in read_lines(rec_log) if line] or [f"code {rec.returncode}"])[-1]
+                say("ERROR", f"The microphone stopped ({why[:120]}). Press the key to start again")
     finally:
-        if rec and rec.poll() is None:
-            rec.kill()
-            rec.wait()
-        tr.finish()
-        if owns_mic:
-            release_mic(cfg, mic_was_used)
+        try:
+            if rec and rec.poll() is None:
+                rec.kill()
+                rec.wait()
+            tr.finish()
+        finally:
+            if owns_mic:
+                release_mic(cfg, mic_was_used)
     if timed_out:
         secs = idle_limit * 0.03
         say("STATUS", "timeout")
@@ -1474,6 +1678,14 @@ def main():
     return 0
 
 
+def run():
+    try:
+        return main()
+    except Exception as e:                               # noqa: BLE001
+        say("ERROR", f"Voice typing stopped: {type(e).__name__}: {e}")     # never without a word
+        return 1
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--linger"]:
         sys.exit(linger(float(sys.argv[2]) if len(sys.argv) > 2 else 45))
@@ -1481,4 +1693,9 @@ if __name__ == "__main__":
         ok, message = save_key(load_settings(), sys.stdin.readline())
         say("OK" if ok else "ERROR", message)
         sys.exit(0 if ok else 1)
-    sys.exit(main())
+    if len(sys.argv) > 1:
+        wanted = sys.argv[1] in ("-h", "--help")
+        print(__doc__.strip() if wanted else f"voice-type: unknown option {sys.argv[1]} (see voice-type --help)",
+              file=sys.stdout if wanted else sys.stderr)
+        sys.exit(0 if wanted else 2)
+    sys.exit(run())

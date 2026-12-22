@@ -105,7 +105,8 @@ install -m 755 "$HERE/voice-type/voice-type" "$BIN/"
 fi
 VT_CONF="$HOME/.config/voice-type.conf"
 if [ -z "$WHISPER_DIR" ] && [ -f "$VT_CONF" ]; then
-  WHISPER_DIR=$(grep -oP '^WHISPER_DIR=\K.*' "$VT_CONF" | tr -d '"' || true)
+  WHISPER_DIR=$(grep -oP '^\s*WHISPER_DIR\s*=\s*\K.*' "$VT_CONF" | tail -1 | sed -E "s/^[\"']//; s/[\"']?\s*$//" || true)
+  WHISPER_DIR=${WHISPER_DIR//\$HOME/$HOME}; WHISPER_DIR=${WHISPER_DIR//\$\{HOME\}/$HOME}; WHISPER_DIR=${WHISPER_DIR/#\~/$HOME}
 fi
 if [ -z "$WHISPER_DIR" ]; then
   WHISPER_DIR=$(dirname "$(dirname "$(find "$HOME" -maxdepth 4 -type f -name whisper-cli -path '*/bin/*' 2>/dev/null | head -1)")" 2>/dev/null || true)
@@ -128,7 +129,8 @@ if [ -n "$WHISPER_DIR" ] && [ -x "$WHISPER_DIR/bin/whisper-cli" ] && ls "$WHISPE
       fi
     fi
   fi
-  sed -i "s|^#\?\s*WHISPER_DIR=.*|WHISPER_DIR=\"$WHISPER_DIR\"|" "$VT_CONF"
+  if grep -qE '^#?\s*WHISPER_DIR\s*=' "$VT_CONF"; then sed -i "s|^#\?\s*WHISPER_DIR\s*=.*|WHISPER_DIR=\"$WHISPER_DIR\"|" "$VT_CONF"
+  else printf 'WHISPER_DIR="%s"\n' "$WHISPER_DIR" >> "$VT_CONF"; fi
   say "Voice typing: Whisper found in $WHISPER_DIR (settings: $VT_CONF)"
   if [ -x "$WHISPER_DIR/bin/whisper-server" ]; then
     say "Voice typing: whisper-server found: fast mode (~0.3 s per phrase)"
@@ -172,6 +174,7 @@ else
 fi
 
 [ $SYSTEM = 1 ] && BIN=/usr/bin
-if [ $was_on = 1 ]; then "$BIN/aux-mic-toggle" on >/dev/null; fi
+if [ $was_on = 1 ]; then "$BIN/aux-mic-toggle" on >/dev/null || warn "The enhanced mic did not start again. To see why: journalctl --user -u aux-mic-enhanced -n 20"; fi
 say "Done. Switch on with the top-bar mic icon, the 'Aux Mic Enhance' launcher, or: aux-mic-toggle on"
-say "Check the installation any time with: ./install.sh --check"
+if [ $SYSTEM = 1 ]; then CHECK="aux-mic-enhance --check"; else CHECK="./install.sh --check"; fi
+say "Check the installation any time with: $CHECK"

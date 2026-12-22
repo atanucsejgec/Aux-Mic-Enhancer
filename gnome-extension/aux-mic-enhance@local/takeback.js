@@ -64,8 +64,10 @@ export function takeBack(entries, win, what, before = null) {
     const count = what === 'all' || what === 'last' ? 0 : what;
     if (!win || !count && !own.length) return nothing;
 
+    const all = own.map(e => e.text).join('');
+    // Apps tell only the last 4000 bytes or so. If that is all our own text, the rest of it is before that.
+    if (before && !count && all.length > before.length && all.endsWith(before)) before = null;
     if (before === null) {
-        const all = own.map(e => e.text).join('');
         if (count) {
             const keep = cutWords(all, count, true);                // that key leaves the space before the word
             return {...nothing, words: count, rest: [...others, ...shorten(own, keep.length)], needSpace: false};
@@ -83,7 +85,7 @@ export function takeBack(entries, win, what, before = null) {
             : [{...e, text: e.text.slice(0, keep.length - places[i]), at: places[i]}]);
         return {...nothing, chars: length(before.slice(keep.length)), removed: before.slice(keep.length),
             rest: [...others, ...rest],
-            needSpace: keep !== '' && !/\s$/.test(keep)};
+            needSpace: needsSpace(keep)};
     }
     const first = what === 'all' ? 0 : own.length - 1;
     const ranges = own.flatMap((e, i) => i < first || places[i] < 0 ? [] : [[places[i], places[i] + e.text.length]]);
@@ -98,7 +100,37 @@ export function takeBack(entries, win, what, before = null) {
     if (/(^|\s)$/.test(before.slice(0, ranges[0][0]))) retype = retype.replace(/^ /, '');   // no double space
     const left = before.slice(0, ranges[0][0]) + retype;
     const removed = ranges.map(([a, b]) => before.slice(a, b)).join('');
-    return {...nothing, chars: length(before.slice(ranges[0][0])), retype, removed, rest, needSpace: left !== '' && !/\s$/.test(left)};
+    return {...nothing, chars: length(before.slice(ranges[0][0])), retype, removed, rest, needSpace: needsSpace(left)};
+}
+
+/**
+ * Does the next phrase start with a space after this text? Not at the start of a text or line, after signs that belong
+ * to the next word, after a quote that was just opened, or in Chinese and Japanese, which are written without spaces.
+ */
+export function needsSpace(before) {
+    const text = before.replace(/[\u200b\u2060]+$/, '');         // web editors keep such invisible characters in empty lines
+    return text !== '' &&
+        !/[\s([{¡¿—/\\@#_]$/.test(text) &&
+        !/(?<!\d\s?)[$€£₹]$/.test(text) &&                       // before the number, not after it ("50 €")
+        !/(^|[\s([{])["'`“”‘’„«]+$/.test(text) &&                // not the end of "the dogs'"
+        !/[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\u3000-\u303f\uff00-\uffef]$/u.test(text);
+}
+
+/** The text in pieces of at most `max` bytes: an app that gets more than 4096 bytes at once is thrown out by Wayland. */
+export function pieces(text, max) {
+    const list = [];
+    let piece = '', size = 0;
+    for (const ch of text) {
+        const code = ch.codePointAt(0), bytes = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+        if (size + bytes > max) {
+            list.push(piece);
+            piece = '';
+            size = 0;
+        }
+        piece += ch;
+        size += bytes;
+    }
+    return piece ? [...list, piece] : list;
 }
 
 // "undo": put back what was deleted last.
@@ -118,7 +150,7 @@ export function putBack(step, same, now, needSpace) {
         return {chars: length(after.slice(same)), text: before.slice(same), exact: true};
     }
     if (now === null && after === null && same) return {chars: 0, text: removed, exact: true};
-    const space = now === null ? needSpace : now !== '' && !/\s$/.test(now);
+    const space = now === null ? needSpace : needsSpace(now);
     const text = removed.replace(/^ +/, '');
     return {chars: 0, text: (space && !text.startsWith('\n') ? ' ' : '') + text, exact: false};
 }

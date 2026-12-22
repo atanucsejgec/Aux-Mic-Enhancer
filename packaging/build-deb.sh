@@ -25,6 +25,7 @@ put 644 "$HERE/LICENSE" "$R/usr/share/doc/aux-mic-enhance/copyright"
 # what the first start needs to write your settings
 put 755 "$HERE/install.sh" "$S/install.sh"
 put 755 "$HERE/tools/setup-whisper.sh" "$S/tools/setup-whisper.sh"
+put 755 "$HERE/tools/check.sh" "$S/tools/check.sh"
 put 644 "$HERE/config/aux-mic-enhanced.conf.in" "$S/config/aux-mic-enhanced.conf.in"
 put 644 "$HERE/config/experimental/aux-mic-enhanced-eq.conf.in" "$S/config/experimental/aux-mic-enhanced-eq.conf.in"
 for f in voice-type.conf.example voice-type-words.example.txt voice-type-fixes.example.txt; do put 644 "$HERE/voice-type/$f" "$S/voice-type/$f"; done

@@ -202,6 +202,7 @@ async function start() {
 
 function stop() {
   cancelAnimationFrame(raf);
+  if (recording) recording.stop();
   if (stream) stream.getTracks().forEach(t => t.stop());
   if (ctx) ctx.close();
   stream = ctx = null;
@@ -283,24 +284,32 @@ function record() {
   const secs = +$('secs').value;
   const name = $('label').value.trim() || `Mic test ${++count}`;
   const chunks = [];
-  const mr = new MediaRecorder(stream);
+  const mr = new MediaRecorder(stream), began = performance.now();
   const frames = [];
-  recording = { collect: (rms, pk) => frames.push([rms, pk]) };
+  let t = 0;
+  const me = recording = {
+    collect: (rms, pk) => frames.push([rms, pk]),
+    stop: () => { clearInterval(t); recording = null; if (mr.state !== 'inactive') mr.stop(); },
+  };
   mr.ondataavailable = e => chunks.push(e.data);
-  mr.onstop = () => {
-    recording = null;
+  mr.onstop = () => {              // also when the mic is stopped, switched or unplugged before the time is up
+    clearInterval(t);
+    if (recording === me) recording = null;
+    $('rec').disabled = !stream; $('rec').textContent = '● Record';
+    const took = (performance.now() - began) / 1000;
+    if (took < 1) return;
     const url = URL.createObjectURL(new Blob(chunks, { type: mr.mimeType }));
-    addResult(name, url, analyse(frames));
-    $('rec').disabled = false; $('rec').textContent = '● Record';
+    // a page in the background gets almost no measurements
+    addResult(name, url, frames.length >= 5 * took ? analyse(frames) : null, mr.mimeType);
   };
   mr.start();
   $('rec').disabled = true;
   let left = secs;
   $('rec').textContent = `Recording… ${left}s`;
-  const t = setInterval(() => {
+  t = setInterval(() => {
     left--;
     if (left > 0) $('rec').textContent = `Recording… ${left}s`;
-    else { clearInterval(t); mr.stop(); }
+    else me.stop();
   }, 1000);
 }
 
@@ -319,23 +328,25 @@ function analyse(frames) {
   return { noise, voice, peak, clipFrames, snr, score };
 }
 
-function addResult(name, url, r) {
+function addResult(name, url, r, type) {      // r = null: not measured
   const tb = $('results');
   if (tb.querySelector('.empty')) tb.innerHTML = '';
-  const grade = ['', ['Noisy', 'g-bad'], ['OK for calls', 'g-ok'], ['Good', 'g-good']][r.score];
+  const grade = r ? ['', ['Noisy', 'g-bad'], ['OK for calls', 'g-ok'], ['Good', 'g-good']][r.score] : ['Not scored', 'g-ok'];
+  const file = /mp4|aac/.test(type) ? 'm4a' : /ogg/.test(type) ? 'ogg' : 'webm';       // Safari records mp4
   const notes = [];
-  if (r.clipFrames) notes.push('too loud: lower input volume');
-  if (r.voice < -40) notes.push('very quiet: speak closer or raise volume');
+  if (!r) notes.push('keep this page in front while it records');
+  if (r?.clipFrames) notes.push('too loud: lower input volume');
+  if (r?.voice < -40) notes.push('very quiet: speak closer or raise volume');
   const tr = document.createElement('tr');
   tr.innerHTML = `
     <td><b></b></td>
     <td><audio controls src="${url}"></audio></td>
-    <td>${r.peak.toFixed(1)} dB</td>
-    <td>${r.noise.toFixed(1)} dB</td>
-    <td>${r.snr.toFixed(0)} dB</td>
-    <td>${r.clipFrames ? `<span class="g-bad">yes (${r.clipFrames})</span>` : 'no'}</td>
+    <td>${r ? r.peak.toFixed(1) + ' dB' : '–'}</td>
+    <td>${r ? r.noise.toFixed(1) + ' dB' : '–'}</td>
+    <td>${r ? r.snr.toFixed(0) + ' dB' : '–'}</td>
+    <td>${!r ? '–' : r.clipFrames ? `<span class="g-bad">yes (${r.clipFrames})</span>` : 'no'}</td>
     <td><span class="grade ${grade[1]}">${grade[0]}</span>${notes.length ? `<div class="hint" style="margin:2px 0 0">${notes.join('; ')}</div>` : ''}</td>
-    <td><a href="${url}" download="${name.replace(/[^\w.-]+/g, '_')}.webm" style="color:var(--blue)">Save</a></td>`;
+    <td><a href="${url}" download="${name.replace(/[^\w.-]+/g, '_')}.${file}" style="color:var(--blue)">Save</a></td>`;
   tr.querySelector('b').textContent = name;
   tb.appendChild(tr);
 }
